@@ -1,99 +1,93 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from threading import Barrier
+
 import pytest
 
-from astrbot_plugin_qq_official_v2panels.store import (
-    PanelStore,
-    RevisionConflict,
-    SnapshotRejected,
-)
+from astrbot_plugin_qq_official_v2panels.migration import SnapshotRejected, parse_snapshot
+from astrbot_plugin_qq_official_v2panels.store import PanelStore, RevisionConflict
 
 
-def snapshot(migratable=True, blockers=None):
-    blockers = blockers or []
-    return {
-        "schema_version": 1,
-        "platform_id": "qq-test",
-        "identity": {"appid": "appid", "environment": "production"},
-        "migratable": migratable,
-        "settings": {
-            "revision": 3,
-            "draft_panels": {
-                scene: {"mode": "custom", "selected": ["help"]}
-                for scene in ("group", "c2c", "channel", "dm")
-            },
-            "applied_panels": {},
-        },
-        "command_bindings": {"help": "binding"},
-        "managed_panels": {
-            scene: {
-                "migratable": not blockers,
-                "blockers": list(blockers),
-                "previous": {"panel_id": "old"},
-            }
-            for scene in ("group", "c2c", "channel", "dm")
-        },
-    }
+@pytest.mark.parametrize("patch", [
+    {"state": "unknown"}, {"state": "writing"}, {"enabled": True}, {"enabled": 0},
+    {"has_pending": True}, {"pending_op_id": "a"}, {"has_manual": True},
+    {"manual_op_id": "a"}, {"platform_id": "other"}, {"blockers": ["pending_write"]},
+    {"previous": {"owner_token": "fixture"}}, {"state": "synced"},
+])
+def test_scene_flags_override_migratable_hint(store, instance, snapshot, patch):
+    snapshot["managed_panels"]["dm"].update(patch)
+    with pytest.raises(SnapshotRejected):
+        store.import_snapshot(instance, snapshot)
+    assert store.imported_snapshot(instance) is None
+    assert store.get_draft(instance, "group")["revision"] == 0
 
 
-def test_drafts_use_optimistic_revisions_and_catalogs_are_local(tmp_path):
-    store = PanelStore(tmp_path / "panels.sqlite3")
-    try:
-        assert store.get_draft("qq-test", "group")["revision"] == 0
-        store.save_catalog("qq-test", "group", {"scene": "group", "nodes": []})
-        assert store.get_catalog("qq-test", "group")["nodes"] == []
-        revision = store.save_draft(
-            "qq-test", "group", {"items": ["help"]}, expected_revision=0
-        )
-        assert revision == 1
-        with pytest.raises(RevisionConflict):
-            store.save_draft(
-                "qq-test", "group", {"items": ["other"]}, expected_revision=0
-            )
-    finally:
-        store.close()
+@pytest.mark.parametrize("patch", [
+    {"schema_version": True}, {"owner_token": "fixture"}, {"platform_id": "other"},
+    {"identity": {"appid": "other", "environment": "production"}},
+    {"identity": {"appid": "app-one", "environment": "sandbox"}},
+    {"settings": {"draft_panels": None}}, {"migratable": False},
+])
+def test_snapshot_matches_live_instance_and_exact_schema(store, instance, snapshot, patch):
+    with pytest.raises(SnapshotRejected):
+        store.import_snapshot(instance, snapshot | patch)
+    assert store.imported_snapshot(instance) is None
 
 
-def test_import_rejects_unresolved_snapshot_without_writing(tmp_path):
-    store = PanelStore(tmp_path / "panels.sqlite3")
-    try:
-        with pytest.raises(SnapshotRejected, match="scene_not_migratable:group"):
-            store.import_snapshot(snapshot(blockers=["pending_write"]))
-        assert store.imported_snapshot("qq-test") is None
-        assert store.get_draft("qq-test", "group")["revision"] == 0
-    finally:
-        store.close()
+def test_malformed_snapshot_fails_cleanly(store, instance, snapshot):
+    with pytest.raises(SnapshotRejected):
+        store.import_snapshot(instance, [])
+    with pytest.raises(SnapshotRejected):
+        parse_snapshot('{"x":1,"x":2}')
+    snapshot["settings"]["draft_panels"] = []
+    with pytest.raises(SnapshotRejected):
+        store.import_snapshot(instance, snapshot)
 
 
-def test_import_preserves_previous_state_without_claiming_remote_panel(tmp_path):
-    store = PanelStore(tmp_path / "panels.sqlite3")
-    try:
-        result = store.import_snapshot(snapshot())
-        assert result["remote_claimed"] is False
-        assert store.get_draft("qq-test", "group")["revision"] == 3
-        assert store.get_bindings("qq-test") == {"help": "binding"}
-        ownership = store.ownership("qq-test", "group")
-        assert ownership["state"] == "not_managed"
-        assert ownership["enabled"] is False
-        assert ownership["panel_id"] is None
-        assert ownership["previous"] == {"panel_id": "old"}
-    finally:
-        store.close()
+def test_migration_retains_baseline_without_activating_bindings(store, instance, snapshot):
+    intent = {"target_type": "specific", "targets": ["001"], "menu_only": False}
+    snapshot["managed_panels"]["group"].update(
+        state="synced", platform_id=instance.platform_id, panel_id="0003", intent=intent,
+        previous={"scope": "group", "target_type": "specific", "group_openids": ["001"],
+                  "panel": {"items": [], "remark": "astrbot-v2:fixture"}},
+    )
+    assert store.import_snapshot(instance, snapshot)["remote_claimed"] is False
+    draft = store.get_draft(instance, "group")
+    assert draft["body"]["intent"] == intent
+    assert not draft["bindings"]
+    assert store.imported_snapshot(instance) == snapshot
+    with pytest.raises(RevisionConflict):
+        store.import_snapshot(instance, snapshot)
+    for other in (replace(instance, appid="app-two"), replace(instance, environment="sandbox"),
+                  replace(instance, platform_id="qq-other")):
+        assert store.imported_snapshot(other) is None
+        assert store.get_draft(other, "group")["revision"] == 0
+    assert store.get_draft(replace(instance, generation="new"), "group") == draft
 
 
-def test_import_rejects_credentials_even_when_the_shape_is_valid(tmp_path):
-    store = PanelStore(tmp_path / "panels.sqlite3")
-    data = snapshot()
-    data["owner_token"] = "never-store"
-    try:
-        with pytest.raises(SnapshotRejected, match="sensitive_field"):
-            store.import_snapshot(data)
-    finally:
-        store.close()
+def test_migration_never_overwrites_a_local_draft(store, instance, snapshot, draft):
+    store.save_draft(instance, "dm", draft, {}, 0)
+    with pytest.raises(RevisionConflict):
+        store.import_snapshot(instance, snapshot)
+    assert store.get_draft(instance, "group")["revision"] == 0
+    assert store.get_draft(instance, "dm")["body"] == draft
+    assert store.imported_snapshot(instance) is None
 
 
-def test_non_object_snapshot_is_rejected(tmp_path):
-    store = PanelStore(tmp_path / "panels.sqlite3")
-    try:
-        with pytest.raises(SnapshotRejected, match="snapshot_invalid"):
-            store.import_snapshot([])
-    finally:
-        store.close()
+def test_two_connections_cannot_save_the_same_revision(tmp_path, store, instance, draft):
+    barrier = Barrier(2)
+
+    def edit():
+        local = PanelStore(tmp_path / "panels.sqlite3")
+        try:
+            barrier.wait(timeout=5)
+            return local.save_draft(instance, "group", draft, {}, 0)
+        except RevisionConflict:
+            return "conflict"
+        finally:
+            local.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(edit) for _ in range(2)]
+        assert {future.result() for future in futures} == {1, "conflict"}
+    assert store.get_draft(instance, "group")["revision"] == 1

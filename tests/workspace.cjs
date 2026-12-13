@@ -1,0 +1,81 @@
+const assert = require("node:assert/strict");
+const { chromium } = require("/opt/playwright-core");
+const snapshot = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+
+async function run() {
+  const browser = await chromium.launch({executablePath: "/opt/chrome/chrome-headless-shell"});
+  try {
+    const page = await browser.newPage({ viewport: {width: 1080, height: 900} });
+    page.setDefaultTimeout(7500);
+    const errors = [];
+    page.on("pageerror", err => errors.push(err.name));
+    await page.goto(process.argv[2]);
+    const frame = page.frameLocator("iframe");
+    const at = id => frame.locator("#" + id);
+    const status = text => at("status").filter({hasText: text}).waitFor();
+    const checkWidth = async () => {
+      assert(await frame.locator("html").evaluate(el => el.scrollWidth <= el.clientWidth));
+    };
+    await at("editor").waitFor();
+    assert.equal(await at("platform").inputValue(), "hook");
+    await frame.locator("summary").click();
+    await at("file").setInputFiles({name:"export.json", mimeType:"application/json", buffer:Buffer.from(snapshot)});
+    await at("approve").check();
+    await at("import").click();
+    await status("已导入四个场景");
+    await frame.locator("summary").click();
+    assert.match(await at("selected").innerText(), /\/sid/);
+    await at("search").fill("/help");
+    await at("choices").getByRole("button", {name: "添加"}).first().click();
+    const selected = at("selected").locator("li");
+    await selected.last().getByRole("button", {name: "上移"}).click();
+    assert.equal(await selected.first().locator("strong").innerText(), "/help");
+    await at("preview").click();
+    await status("预览已生成");
+    assert.deepEqual(await at("items").locator("strong").allTextContents(), ["/help", "/sid", "/v2menu"]);
+    await selected.first().getByRole("button", {name: "移除"}).click();
+    assert(await at("confirm").isDisabled());
+    await at("scope").selectOption("specific");
+    await at("preview").click();
+    await status("请填写目标");
+    assert.equal(await at("targets").getAttribute("aria-invalid"), "true");
+    await at("targets").fill("001-hook");
+    assert.equal(await at("targets").getAttribute("aria-invalid"), null);
+    await at("preview").click();
+    await status("预览已生成");
+    assert.match(await at("items").innerText(), /\/v2menu/);
+    assert(await at("save").isDisabled());
+    await at("scene").selectOption("dm");
+    await frame.getByText("继续编辑").click();
+    await frame.locator("#editor:enabled").waitFor();
+    assert.equal(await at("scene").inputValue(), "group");
+    await at("search").fill("s");
+    await at("platform").evaluate(el => el.ownerDocument.defaultView.scrollTo(0, 0));
+    await checkWidth();
+    await page.screenshot({path:"/results/desktop.png"});
+    await page.setViewportSize({width:390, height:900});
+    await checkWidth();
+    await page.evaluate(() => send({kind:"context", context:{isDark:true}}));
+    await frame.locator('html[data-theme="dark"]').waitFor();
+    await at("preview").evaluate(el => el.scrollIntoView({block:"center"}));
+    await page.screenshot({path:"/results/mobile.png"});
+    await at("scene").selectOption("c2c");
+    await frame.getByText("放弃修改", {exact:true}).click();
+    await status("已读取本地草稿");
+    await at("mode").selectOption("menu");
+    await at("preview").click();
+    await status("预览已生成");
+    await at("confirm").check();
+    await at("save").click();
+    await status("草稿已保存");
+    await at("refresh").click();
+    await status("已读取本地草稿");
+    assert.equal(await at("mode").inputValue(), "menu");
+    assert.match(await at("revision").innerText(), /2/);
+    assert.deepEqual(errors, []);
+    console.log("Chromium", browser.version(), "import, validation, discard/cancel, preview, confirm, save and reload passed");
+  } finally {
+    await browser.close();
+  }
+}
+run().catch(error => { console.error(error.message.replace(/eyJ[^ ]+/g,"[redacted]")); process.exitCode = 1; });
