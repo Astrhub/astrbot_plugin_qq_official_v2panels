@@ -16,7 +16,7 @@ from .migration import MAX_SNAPSHOT, SnapshotRejected, parse_snapshot
 from .store import PanelStoreError, RevisionConflict
 
 NAME = "astrbot_plugin_qq_official_v2panels"
-ROUTES = ("bootstrap", "load", "preview", "save", "import")
+ROUTES = ("bootstrap", "load", "preview", "save", "import", "reserve", "release", "reconcile")
 HEADERS = {"Cache-Control": "no-store"}
 
 
@@ -102,6 +102,8 @@ class Control:
                             return error("confirmation_required", "请确认导入四个场景。", 400)
                         snapshot = parse_snapshot(body.get("snapshot"))
                         result = workspace.store.import_snapshot(instance, snapshot)
+                    elif operation in {"reserve", "release", "reconcile"}:
+                        result = await workspace.coordinate(instance, scene, operation, body)
                     else:
                         result = await workspace.preview(instance, scene, body, save=operation == "save")
             return json_response(result, headers=HEADERS)

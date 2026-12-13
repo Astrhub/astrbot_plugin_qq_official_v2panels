@@ -53,6 +53,11 @@ li button { padding: 6px 9px; }
 #items li { display: block; }
 small { display: block; margin: 2px 0 0; }
 code { font: 12px/1.5 ui-monospace, monospace; color: var(--muted); overflow-wrap: anywhere; }
+#reservation { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+#scopeState { color: var(--ink); font-weight: 550; }
+#observation { white-space: pre-line; }
+#reservation .check { margin: 12px 0; }
+#controls button { margin: 0 6px 6px 0; }
 details { border-top: 1px solid var(--line); padding: 16px 0; margin-top: 24px; }
 summary { font-weight: 600; }
 input[type=file] { margin-top: 12px; }

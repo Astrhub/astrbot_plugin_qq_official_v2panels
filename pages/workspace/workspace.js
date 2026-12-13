@@ -50,6 +50,7 @@ function resetPreview() {
 
 function changed() {
   dirty = true;
+  renderScope(current.scope);
   resetPreview();
   $("targets").removeAttribute("aria-invalid");
   status("有未保存的修改");
@@ -116,6 +117,63 @@ function renderSelection() {
   renderChoices();
 }
 
+function allowScopeChange() {
+  const approved = !dirty && $("approveScope").checked;
+  $("reserve").disabled = !approved || !current.scope.can_reserve;
+  $("release").disabled = !approved || !current.scope.can_release;
+}
+
+function renderScope(scope) {
+  current.scope = scope;
+  const labels = {
+    free: "尚未预留。请先预览并保存草稿。",
+    reserved: "本地预留：草稿版本 " + scope.revision,
+    foreign_owner: "同一机器人的其他实例已预留此场景。",
+    unknown: "操作结果未知，请核对原操作，不要重发。",
+    partial: "操作只完成了一部分，已暂停，请人工核对。",
+    panel_drift: "QQ 面板与记录不一致，已暂停。",
+    synced: "QQ 面板与版本 " + scope.revision + " 一致。",
+    failed: scope.error === "not_sent" ? "操作未发出。" : "QQ 已拒绝操作。",
+  };
+  if (scope.can_reserve && scope.state === "free") labels.free = "尚未预留，可预留当前草稿。";
+  let label = labels[scope.state];
+  if (scope.retry_at > Date.now() / 1000) {
+    label += " 请在 " + new Date(scope.retry_at * 1000).toLocaleString("zh-CN") + " 后刷新。";
+  }
+  $("scopeState").textContent = label;
+  const observations = {
+    inventory: "QQ 在此场景有 " + scope.count + " 个面板，未接管。",
+    snapshot_match: "旧面板与导入快照一致，未接管。",
+    snapshot_drift: "旧面板与导入快照不一致，未接管。",
+  };
+  $("observation").hidden = !scope.checked;
+  const observation = observations[scope.observation];
+  $("observation").textContent = scope.checked ?
+    (observation ? observation + "\n" : "") + "上次核对：" + new Date(scope.checked * 1000).toLocaleString("zh-CN") : "";
+  $("operation").hidden = !scope.operation_id;
+  $("operation").textContent = scope.operation_id ? "操作 ID：" + scope.operation_id : "";
+  $("reconcile").disabled = ["foreign_owner", "partial"].includes(scope.state);
+  $("controls").hidden = !scope.can_reserve && !scope.can_release;
+  $("reserve").hidden = !scope.can_reserve;
+  $("release").hidden = !scope.can_release;
+  $("approveScope").checked = false;
+  $("approveScope").disabled = dirty;
+  allowScopeChange();
+}
+
+$("approveScope").onchange = allowScopeChange;
+for (const action of ["reserve", "release", "reconcile"]) {
+  $(action).onclick = () => run(async () => {
+    const body = {version: current.scope.version, revision: current.revision, confirm: $("approveScope").checked};
+    $("approveScope").checked = false;
+    allowScopeChange();
+    if (action === "reconcile") status("正在核对面板状态…");
+    renderScope(await call(action, body));
+    status({reserve: "已在本地预留当前草稿。", release: "已释放本地预留，草稿仍保留。",
+      reconcile: "核对完成，请查看场景预留状态。"}[action]);
+  });
+}
+
 async function load() {
   $("editor").hidden = true;
   status("正在读取实例目录…");
@@ -138,6 +196,7 @@ async function load() {
   renderSelection();
   resetPreview();
   dirty = false;
+  renderScope(current.scope);
   $("editor").hidden = false;
   status(current.revision ? "已读取本地草稿" : "此场景还没有草稿，可以先添加指令或导入快照。");
 }
@@ -214,6 +273,7 @@ $("save").onclick = () => run(async () => {
   current.revision = result.revision;
   $("revision").textContent = "草稿版本 " + result.revision;
   dirty = false;
+  renderScope(result.scope);
   $("save").disabled = $("confirm").disabled = true;
   status("草稿已保存到本地，未发布。");
 });

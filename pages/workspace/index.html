@@ -11,7 +11,7 @@
 <body>
   <main>
     <header>
-      <div><h1>QQ 指令面板</h1><p>仅编辑本地草稿，不会发布到 QQ。</p></div>
+      <div><h1>QQ 指令面板</h1><p>在本地编辑草稿和预留场景，不会发布到 QQ。</p></div>
       <button id="refresh">刷新</button>
     </header>
     <p role="status" id="status" aria-live="polite">正在连接 AstrBot…</p>
@@ -51,6 +51,21 @@
           <ol id="items"></ol>
           <label class="check"><input type="checkbox" id="confirm" disabled>确认预览中的指令、顺序及来源</label>
           <button class="primary" id="save" disabled>保存本地草稿</button>
+          <div id="reservation">
+            <div class="section-title">
+              <h2>场景预留</h2>
+              <button id="reconcile" title="只读查询 QQ，不会发布或接管面板">核对状态</button>
+            </div>
+            <p id="scopeState" aria-live="polite"></p>
+            <p id="observation" hidden></p>
+            <code id="operation" hidden></code>
+            <p>同一机器人每个场景只允许一个实例预留。核对时只读取 QQ 面板。</p>
+            <div id="controls" hidden>
+              <label class="check"><input type="checkbox" id="approveScope">确认修改本地预留，不发布到 QQ</label>
+              <button id="reserve" disabled>预留当前版本</button>
+              <button id="release" disabled>释放预留</button>
+            </div>
+          </div>
         </section>
       </div>
       <details>

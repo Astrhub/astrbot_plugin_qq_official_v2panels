@@ -72,8 +72,34 @@ async function run() {
     await status("已读取本地草稿");
     assert.equal(await at("mode").inputValue(), "menu");
     assert.match(await at("revision").innerText(), /2/);
+    assert(await at("reserve").isDisabled());
+    await at("approveScope").check();
+    await at("reserve").click();
+    await status("已在本地预留");
+    assert(await at("release").isDisabled());
+    await at("reconcile").click();
+    await status("核对完成");
+    assert.match(await at("observation").innerText(), /有 2 个面板，未接管/);
+    await at("refresh").click();
+    await status("已读取本地草稿");
+    assert.match(await at("scopeState").innerText(), /本地预留：草稿版本 2/);
+    assert.match(await at("observation").innerText(), /有 2 个面板/);
+    await at("reservation").evaluate(el => el.scrollIntoView({block:"center"}));
+    await checkWidth();
+    await page.screenshot({path:"/results/reservation-mobile.png"});
+    await page.setViewportSize({width:1080, height:900});
+    await page.evaluate(() => send({kind:"context", context:{isDark:false}}));
+    await frame.locator('html:not([data-theme="dark"])').waitFor();
+    await at("platform").evaluate(el => el.ownerDocument.defaultView.scrollTo(0, 0));
+    await checkWidth();
+    await page.screenshot({path:"/results/reservation-desktop.png"});
+    await at("approveScope").check();
+    await at("release").click();
+    await status("已释放本地预留");
+    assert.match(await at("scopeState").innerText(), /尚未预留/);
+    assert.match(await at("revision").innerText(), /2/);
     assert.deepEqual(errors, []);
-    console.log("Chromium", browser.version(), "import, validation, discard/cancel, preview, confirm, save and reload passed");
+    console.log("Chromium", browser.version(), "import, validation, discard/cancel, preview, confirm, save, reserve, check and release passed");
   } finally {
     await browser.close();
   }

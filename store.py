@@ -1,4 +1,4 @@
-"""Persist instance-scoped local drafts and unclaimed migration evidence."""
+"""Persist instance drafts, migration evidence and robot-wide panel reservations."""
 
 import json
 import sqlite3
@@ -40,6 +40,10 @@ class Instance:
         return encode([self.platform_id, self.appid, self.environment])
 
     @property
+    def robot(self) -> str:
+        return encode([self.appid, self.environment])
+
+    @property
     def identity(self) -> dict:
         return {"appid": self.appid, "environment": self.environment}
 
@@ -62,6 +66,15 @@ class PanelStore:
                 );
                 CREATE TABLE IF NOT EXISTS migrations (
                     instance TEXT PRIMARY KEY, snapshot TEXT NOT NULL, imported_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS confirmed_plans (
+                    instance TEXT NOT NULL, scene TEXT NOT NULL,
+                    revision INTEGER NOT NULL, fingerprint TEXT NOT NULL,
+                    PRIMARY KEY (instance, scene)
+                );
+                CREATE TABLE IF NOT EXISTS panel_scopes (
+                    robot TEXT NOT NULL, scene TEXT NOT NULL, version INTEGER NOT NULL,
+                    owner TEXT, body TEXT NOT NULL, PRIMARY KEY (robot, scene)
                 );
                 """
             )
@@ -117,7 +130,8 @@ class PanelStore:
             }
         return {"revision": row[0], "body": json.loads(row[1]), "bindings": json.loads(row[2])}
 
-    def save_draft(self, instance: Instance, scene: str, draft: dict, bindings: dict, revision: int) -> int:
+    def save_draft(self, instance: Instance, scene: str, draft: dict, bindings: dict,
+                   revision: int, *, fingerprint: str | None = None) -> int:
         self._check(scene)
         check_draft(scene, draft)
         if type(revision) is not int or revision < 0:
@@ -130,6 +144,11 @@ class PanelStore:
                 "INSERT OR REPLACE INTO local_drafts VALUES (?, ?, ?, ?, ?)",
                 (instance.key, scene, revision + 1, encode(draft), encode(bindings)),
             )
+            if fingerprint is not None:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO confirmed_plans VALUES (?, ?, ?, ?)",
+                    (instance.key, scene, revision + 1, fingerprint),
+                )
         return revision + 1
 
     def import_snapshot(self, instance: Instance, snapshot: dict) -> dict:
@@ -165,6 +184,49 @@ class PanelStore:
             "SELECT snapshot FROM migrations WHERE instance=?", (instance.key,)
         ).fetchone()
         return json.loads(row[0]) if row else None
+
+    def confirmed_plan(self, instance: Instance, scene: str, revision: int) -> str | None:
+        self._check(scene)
+        row = self.db.execute(
+            "SELECT fingerprint FROM confirmed_plans WHERE instance=? AND scene=? AND revision=?",
+            (instance.key, scene, revision),
+        ).fetchone()
+        return row[0] if row else None
+
+    def scope(self, instance: Instance, scene: str) -> dict:
+        self._check(scene)
+        row = self.db.execute(
+            "SELECT version, owner, body FROM panel_scopes WHERE robot=? AND scene=?",
+            (instance.robot, scene),
+        ).fetchone()
+        if row is None:
+            return {"version": 0, "owner": None}
+        return {**json.loads(row[2]), "version": row[0], "owner": row[1]}
+
+    def save_scope(self, instance: Instance, scene: str, before: dict, changes: dict | None,
+                   *, draft_revision: int | None = None) -> dict:
+        """Commit one transition only if its owner, version and draft are still current."""
+        self._check(scene)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            current = self.scope(instance, scene)
+            if current != before or current["owner"] not in (None, instance.platform_id):
+                raise RevisionConflict("本地预留已变更或属于其他实例，请刷新。")
+            if draft_revision is not None and self.get_draft(instance, scene)["revision"] != draft_revision:
+                raise RevisionConflict("草稿已变更，请刷新后再操作。")
+            version = current.pop("version") + 1
+            current.pop("owner")
+            # Keep the version after release so stale pages cannot reclaim the slot.
+            owner = instance.platform_id if changes is not None else None
+            state = current | changes if changes is not None else {}
+            data = encode(state)
+            if len(data.encode()) > 256 * 1024:
+                raise PanelStoreError("面板状态超过本地记录上限。")
+            self.db.execute(
+                "INSERT OR REPLACE INTO panel_scopes VALUES (?, ?, ?, ?, ?)",
+                (instance.robot, scene, version, owner, data),
+            )
+        return {**state, "version": version, "owner": owner}
 
     def close(self) -> None:
         if not self.closed:

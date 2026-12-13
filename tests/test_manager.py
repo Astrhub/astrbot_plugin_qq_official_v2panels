@@ -87,3 +87,50 @@ async def test_check_each_target_on_preview_and_save(services, instance, draft):
     draft["intent"]["targets"] = ["no"]
     with pytest.raises(CatalogError, match="有效聊天"):
         await manager.preview(instance, "group", body, save=True)
+
+
+async def test_reserve_requires_a_saved_live_preview_even_without_commands(services, instance, catalog, store, snapshot):
+    manager, _, _ = services
+    snapshot["settings"]["draft_panels"]["group"]["selected"] = []
+    store.import_snapshot(instance, snapshot)
+    request = {"confirm": True, "version": 0, "revision": 1}
+    with pytest.raises(RevisionConflict):
+        await manager.coordinate(instance, "group", "reserve", request)
+    body = {"draft": store.get_draft(instance, "group")["body"], "revision": 1}
+    plan = await manager.preview(instance, "group", body)
+    await manager.preview(instance, "group", dict(body, confirm=True, preview_id=plan["preview_id"]), save=True)
+    request["revision"] = 2
+    for invalid in (False, 1, "true"):
+        with pytest.raises(CatalogError):
+            await manager.coordinate(instance, "group", "reserve", dict(request, confirm=invalid))
+    catalog["panel_menu"]["command"] = "!v2menu"
+    with pytest.raises(RevisionConflict):
+        await manager.coordinate(instance, "group", "reserve", request)
+    assert store.scope(instance, "group")["owner"] is None
+    catalog["panel_menu"]["command"] = "/v2menu"
+    scope = await manager.coordinate(instance, "group", "reserve", request)
+    assert scope["can_release"] and scope["revision"] == 2
+    request["version"] = scope["version"]
+    with pytest.raises(RevisionConflict):
+        await manager.coordinate(instance, "group", "release", dict(request, version=True))
+    await manager.coordinate(instance, "group", "release", request)
+    assert store.get_draft(instance, "group")["revision"] == 2
+    with pytest.raises(RevisionConflict):
+        await manager.coordinate(instance, "group", "reserve", dict(request, version=0))
+
+
+async def test_cannot_save_a_check_after_generation_change_or_revoke(services, instance, store):
+    manager, refs, _ = services
+
+    async def switched(*args, **kwargs):
+        refs[0]["generation"] = "next"
+        return {"records": [], "is_end": True}
+
+    manager.native.get_panels = switched
+    body = {"version": 0, "revision": 0}
+    with pytest.raises(RevisionConflict):
+        await manager.coordinate(instance, "group", "reconcile", body)
+    assert store.scope(instance, "group")["owner"] is None
+    manager.revoke()
+    with pytest.raises(PanelStoreError):
+        await manager.coordinate(instance, "group", "reconcile", body)

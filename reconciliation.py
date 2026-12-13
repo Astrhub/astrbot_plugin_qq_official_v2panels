@@ -1,0 +1,221 @@
+"""Compare local panel reservations with public QQ receipts and read-only views."""
+
+import math
+import time
+from email.utils import parsedate_to_datetime
+from urllib.parse import quote
+from uuid import uuid4
+
+from .catalog import MAX_ITEMS, check_ids, digest, identifier
+from .store import PanelStoreError, RevisionConflict
+
+
+def canonical(scene: str, intent: dict, items: list, remark: str) -> dict:
+    panel = {
+        "items": [
+            {"type": "command", "name": item["name"], "desc": item["desc"], "only_admin": False}
+            for item in items
+        ],
+        "remark": remark,
+    }
+    result = {"scope": scene, "target_type": intent["target_type"], "panel": panel}
+    if intent["targets"]:
+        field = "group_openids" if scene == "group" else "user_openids"
+        result[field] = sorted(intent["targets"])
+    return result
+
+
+def reservable(state: dict) -> bool:
+    return (
+        not state.get("pending") and state.get("state") not in ("unknown", "partial", "panel_drift")
+        and (state.get("retry_at") or 0) <= time.time()
+    )
+
+
+def reservation(scene: str, draft: dict, plan: dict, state: dict) -> dict:
+    if not reservable(state):
+        raise RevisionConflict("请先核对未决操作或面板差异。")
+    previous = state.get("previous")
+    remark = previous["panel"]["remark"] if previous else "astrbot-v2:" + uuid4().hex
+    desired = canonical(scene, draft["body"]["intent"], plan["items"], remark)
+    if previous and (previous | {"panel": desired["panel"]}) != desired:
+        raise RevisionConflict("已有面板不能更换场景或目标。")
+    return {
+        "state": "reserved", "revision": draft["revision"], "fingerprint": digest(plan),
+        "canonical": desired, "previous": previous, "panel_id": state.get("panel_id"),
+        "pending": None, "checked": None, "error": None, "retry_at": None,
+        "observation": None, "count": None,
+    }
+
+
+def begin_operation(store, instance, scene: str, state: dict) -> dict:
+    """Record an unresolved attempt before an operation ID can leave the workspace."""
+    if (
+        state["owner"] != instance.platform_id or state["state"] != "reserved"
+        or state["pending"] or (state["retry_at"] or 0) > time.time()
+        or store.confirmed_plan(instance, scene, state["revision"]) != state["fingerprint"]
+    ):
+        raise RevisionConflict("当前预留不允许登记新操作。")
+    snapshot = store.imported_snapshot(instance)
+    if snapshot and snapshot["managed_panels"][scene]["panel_id"]:
+        raise RevisionConflict("旧面板仅供核对，不能直接登记操作。")
+    pending = {"op_id": uuid4().hex, "kind": "update_panel" if state["panel_id"] else "create_panel"}
+    return store.save_scope(instance, scene, state, {
+        "state": "unknown", "pending": pending, "checked": None, "retry_at": None,
+        "observation": None, "count": None,
+    }, draft_revision=state["revision"])
+
+
+def _panel_id(value) -> bool:
+    return identifier(value) and value not in (".", "..")
+
+
+def _matches(detail, panel_id, expected, version=None) -> bool:
+    if type(detail) is not dict or detail.get("panel_id") != panel_id:
+        return False
+    if detail.get("scope") != expected["scope"] or detail.get("target_type") != expected["target_type"]:
+        return False
+    if version is not None and (type(detail.get("version")) is not int or detail["version"] != version):
+        return False
+    for field in ("user_openids", "group_openids"):
+        ids = detail.get(field, [])
+        if not check_ids(ids, 1000) or sorted(ids) != expected.get(field, []):
+            return False
+    panel = detail.get("panel")
+    if type(panel) is not dict or panel.keys() - {"items", "remark", "version"}:
+        return False
+    if panel.get("remark", "") != expected["panel"]["remark"]:
+        return False
+    items = panel.get("items")
+    if type(items) is not list or len(items) > MAX_ITEMS:
+        return False
+    normalized = []
+    for item in items:
+        if type(item) is not dict or type(item.get("only_admin", False)) is not bool:
+            return False
+        normalized.append({"type": "command", "desc": "", "only_admin": False, **item})
+    return normalized == expected["panel"]["items"]
+
+
+async def _scene_count(native, ref, scene) -> int:
+    """List this scene for information only; matching content cannot establish ownership."""
+    cursor = None
+    seen, ids = set(), set()
+    for _ in range(8):
+        page = await native.get_panels(ref, scene, cursor=cursor, limit=50)
+        if type(page) is not dict or type(page.get("records")) is not list or type(page.get("is_end")) is not bool:
+            raise PanelStoreError("面板列表不完整。")
+        for record in page["records"]:
+            if type(record) is not dict or record.get("scope") != scene or not _panel_id(record.get("panel_id")):
+                raise PanelStoreError("面板列表中的场景或 ID 无效。")
+            if record["panel_id"] in ids:
+                raise PanelStoreError("面板列表中有重复 ID。")
+            ids.add(record["panel_id"])
+        cursor = page.get("next_cursor")
+        if page["is_end"]:
+            if cursor not in (None, ""):
+                raise PanelStoreError("面板分页的结束标记与游标冲突。")
+            return len(ids)
+        if type(cursor) is not str or not 0 < len(cursor) <= 4096 or cursor in seen:
+            raise PanelStoreError("面板列表游标无效。")
+        seen.add(cursor)
+    raise PanelStoreError("面板列表分页超过上限。")
+
+
+def _retry_at(error, now):
+    if type(error) is not dict:
+        return None
+    value = error.get("retry_after")
+    if value is None and error.get("code") not in (
+        "connect_failed", "network_failure", "request_deadline", "request_capacity",
+        "extension_capacity", "qq_rate_limited",
+    ):
+        return None
+    try:
+        delay = float(value)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            delay = parsedate_to_datetime(value).timestamp() - now
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            delay = 5
+    return now + max(5, delay) if math.isfinite(now + delay) else now + 60
+
+
+async def _detail(native, ref, panel_id):
+    try:
+        return await native.get_panel(ref, panel_id)
+    except Exception as exc:
+        if getattr(exc, "business_code", None) == 40030006:
+            return None
+        raise
+
+
+async def _receipt(native, ref, state) -> dict:
+    pending = state["pending"]
+    unresolved = {"state": "unknown", "error": "unconfirmed"}
+    try:
+        report = await native.extension_status(ref, pending["op_id"])
+    except Exception as exc:
+        if getattr(exc, "code", None) != "operation_not_found":
+            raise
+        return unresolved
+    panel_id = state["panel_id"]
+    context = {"method": "POST", "path": "/v2/panels"}
+    if panel_id is not None:
+        context = {"method": "PUT", "path": "/v2/panels/" + quote(panel_id, safe="")}
+    if (
+        type(report) is not dict or report.get("op_id") != pending["op_id"]
+        or report.get("kind") != pending["kind"] or report.get("context") != context
+    ):
+        return unresolved
+    outcome = report.get("state")
+    if outcome == "partial":
+        return {"state": "partial", "error": "partial"}
+    if outcome in ("not_sent", "rejected") and report.get("result") is None:
+        retry_at = _retry_at(report.get("error"), time.time()) if outcome == "not_sent" else None
+        return {"state": "failed", "pending": None, "error": outcome, "retry_at": retry_at}
+    result = report.get("result")
+    if (
+        outcome != "succeeded" or report.get("error") is not None
+        or type(result) is not dict or result.get("state") != "succeeded"
+    ):
+        return unresolved
+    version = None
+    if panel_id is None:
+        panel_id = result.get("panel_id")
+        if not _panel_id(panel_id):
+            return unresolved
+    else:
+        version = result.get("version")
+        if type(version) is not int:
+            return unresolved
+    detail = await _detail(native, ref, panel_id)
+    if not _matches(detail, panel_id, state["canonical"], version):
+        return {"state": "panel_drift", "error": "panel_drift"}
+    return {
+        "state": "synced", "panel_id": panel_id, "previous": state["canonical"],
+        "pending": None, "error": None, "retry_at": None,
+    }
+
+
+async def reconcile(native, ref, scene: str, state: dict, imported: dict | None) -> dict:
+    if state.get("state") == "partial":
+        raise RevisionConflict("操作只完成了一部分，请保留记录并人工核对。")
+    if state.get("pending"):
+        return await _receipt(native, ref, state)
+    if state.get("panel_id"):
+        panel_id = state["panel_id"]
+        detail = await _detail(native, ref, panel_id)
+        if not _matches(detail, panel_id, state["previous"]):
+            return {"state": "panel_drift", "resume_state": state.get("resume_state") or state["state"]}
+        if state["state"] == "panel_drift":
+            return {"state": state["resume_state"], "resume_state": None}
+        return {"state": state["state"]}
+    if imported and imported["panel_id"]:
+        panel_id = imported["panel_id"]
+        if not _panel_id(panel_id):
+            raise PanelStoreError("快照中的面板 ID 无效。")
+        detail = await _detail(native, ref, panel_id)
+        matches = _matches(detail, panel_id, imported["previous"])
+        return {"observation": "snapshot_match" if matches else "snapshot_drift"}
+    return {"observation": "inventory", "count": await _scene_count(native, ref, scene)}
