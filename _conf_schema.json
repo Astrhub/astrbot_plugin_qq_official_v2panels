@@ -1,0 +1,8 @@
+{
+  "enabled": {
+    "type": "bool",
+    "description": "启用 QQ 指令面板工作区",
+    "default": true,
+    "hint": "第一阶段只保存目录、草稿和迁移数据，不发布远端面板。"
+  }
+}
