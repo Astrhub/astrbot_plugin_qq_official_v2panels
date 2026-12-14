@@ -18,6 +18,10 @@ class RevisionConflict(PanelStoreError):
     """The requested write would overwrite local work."""
 
 
+class PanelWriteDisabled(PanelStoreError):
+    """The adapter has not enabled panel writes, so nothing may be sent to QQ."""
+
+
 def encode(value) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 

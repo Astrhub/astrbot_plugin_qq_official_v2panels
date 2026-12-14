@@ -20,8 +20,6 @@ import pytest
 from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from astrbot_plugin_qq_official_v2panels.reconciliation import begin_operation
-
 NAME = "astrbot_plugin_qq_official_v2panels"
 ADAPTER = "astrbot_plugin_qq_official_v2adapter"
 API = "/api/v1/plugins/extensions/" + NAME
@@ -79,7 +77,8 @@ async def upstream(monkeypatch):
                 first = "cursor" not in request.query
                 assert first or request.query["cursor"] == "next+page"
                 return web.json_response({
-                    "records": [{"scope": request.query["scope"], "panel_id": "01" if first else "02"}],
+                    "records": [{"scope": request.query["scope"],
+                                 "panel_id": request.query["scope"] + ("-01" if first else "-02")}],
                     "is_end": not first, "next_cursor": "next+page" if first else "",
                 })
             assert appid == "fixture-ws" and request.path == "/v2/panels/0001"
@@ -145,14 +144,11 @@ async def enter_webhook(client, config):
     assert response.status_code == 200 and response.json() == {"op": 12}
 
 
-async def export_snapshot(client, name, headers):
+async def mutate(client, name, headers, patch):
+    """Save and apply one adapter settings patch through the real management routes."""
     params = {"platform_id": name, "scene": "group"}
     boot = (await client.get(LEGACY + "/bootstrap", headers=headers)).json()
     config = (await client.get(LEGACY + "/config", params=params, headers=headers)).json()
-    catalog = (await client.get(LEGACY + "/commands", params=params, headers=headers)).json()
-    sid = next(node for node in catalog["nodes"] if node["command"] == "/sid")
-    patch = {"panels": {"group": {"mode": "custom", "selected": [sid["id"]]}}}
-    patch["extensions"] = {"panel_writes": True}
     for action in ("save", "apply"):
         result = await client.post(LEGACY + "/config/mutate", headers=headers, json={
             **params, "operation": action, "csrf": boot["csrf"], "confirm": True,
@@ -161,6 +157,14 @@ async def export_snapshot(client, name, headers):
         })
         assert result.status_code == 200, result.json().get("code")
         config = result.json()
+    return config
+
+
+async def export_snapshot(client, name, headers):
+    params = {"platform_id": name, "scene": "group"}
+    catalog = (await client.get(LEGACY + "/commands", params=params, headers=headers)).json()
+    sid = next(node for node in catalog["nodes"] if node["command"] == "/sid")
+    await mutate(client, name, headers, {"panels": {"group": {"mode": "custom", "selected": [sid["id"]]}}})
     export = await client.get(LEGACY + "/panels/export", params=params, headers=headers)
     assert export.status_code == 200
     assert export.json()["command_bindings"] == {sid["id"]: sid["binding"]}
@@ -193,7 +197,7 @@ async def exercise_editor(client, headers, session, name, path):
     if name == "hook" and os.environ.get("PANEL_BROWSER"):
         from browser import exercise_browser
 
-        await exercise_browser(client, headers, path, data)
+        await exercise_browser(client, headers, path, data, "gate")
     else:
         result = await post("import", snapshot=data, confirm=True)
         assert not result["remote_claimed"]
@@ -239,68 +243,112 @@ async def exercise_editor(client, headers, session, name, path):
     await post("release", 409, **params, confirm=True)
 
 
-async def seed_receipt(workspace, instance):
-    """Simulate a lost caller using the real adapter against the sandbox-only upstream."""
-    store = workspace.store
-    state = begin_operation(store, instance, "group", store.scope(instance, "group"))
-    payload = state["canonical"]
-    op_id = state["pending"]["op_id"]
-    assert payload["group_openids"] == ["001-" + instance.platform_id]
-    assert [item["name"] for item in payload["panel"]["items"]] == ["/sid", "/v2menu"]
+@asynccontextmanager
+async def legacy(lifecycle, appid, scenes=(), operations=()):
+    """Leave legacy managed-panel rows and unresolved ledger operations in the real adapter stores."""
+    adapter = lifecycle.star_context.get_registered_star(ADAPTER).star_cls
+    robot = json.dumps([appid, "production"], separators=(",", ":"))
+    db = adapter.messages.db
+    base = {"state": "paused", "enabled": False, "platform_id": None, "panel_id": None,
+            "previous": None, "pending": None, "error": None}
+    for scene, fields in scenes:
+        db.execute("INSERT OR REPLACE INTO panels VALUES(?,?,?)", (robot, scene, json.dumps(base | fields)))
+    for op_id, state in operations:
+        db.execute("INSERT INTO extension_ops VALUES(?,?,?,?,?,?,NULL,NULL,NULL)",
+                   (robot, op_id, "panel_sync", "binding", state, 0))
+    db.commit()
     try:
-        result = await workspace.native.create_panel(
-            workspace._ref(instance), "group", payload["panel"], target_type="specific",
-            group_openids=payload["group_openids"], operation_id=op_id,
-        )
-    except Exception as exc:
-        assert instance.platform_id == "hook" and getattr(exc, "phase", None) == "result_unknown"
-    else:
-        assert instance.platform_id == "ws" and result["panel_id"] == "0001"
-    return op_id
+        yield
+    finally:
+        db.execute("DELETE FROM panels WHERE robot=? AND scene IN ('group','c2c','channel','dm')", (robot,))
+        for op_id, _ in operations:
+            db.execute("DELETE FROM extension_ops WHERE robot=? AND op_id=?", (robot, op_id))
+        db.commit()
+
+
+def publish_body(scope, revision):
+    return {"version": scope["version"], "revision": revision, "fingerprint": scope["fingerprint"],
+            "confirm_publish": True}
+
+
+async def publish_gates(client, headers, session, scope, revision, lifecycle):
+    """Exercise every publish gate against the real adapter before any write reaches QQ."""
+    post = editor_api(client, headers, session)
+    body = publish_body(scope, revision)
+    await post("publish", 400, **body | {"confirm_publish": False})
+    await post("publish", 403, **body | {"csrf": "invalid"})
+    assert (await post("publish", 403, **body))["code"] == "panel_writes_disabled"
+    assert (await post("load"))["scope"]["publish_blockers"] == ["panel_writes_disabled"]
+    await mutate(client, session["platform_id"], headers, {"extensions": {"panel_writes": True}})
+    opened = (await post("load"))["scope"]
+    assert opened["publish_blockers"] == [] and opened["can_publish"] and opened["panel_writes"]
+    async with legacy(lifecycle, "fixture-" + session["platform_id"], scenes=[("group", {"enabled": True})]):
+        assert (await post("publish", 409, **body))["code"] == "conflict"
+        assert (await post("load"))["scope"]["publish_blockers"] == ["legacy_scope_enabled"]
+    async with legacy(lifecycle, "fixture-" + session["platform_id"], operations=[("op-fixture", "unknown")]):
+        assert (await post("publish", 409, **body))["code"] == "conflict"
+        assert (await post("load"))["scope"]["publish_blockers"] == ["unresolved_legacy_op"]
+    async with legacy(lifecycle, "fixture-" + session["platform_id"],
+                      scenes=[("group", {"state": "synced", "panel_id": "0003"})]):
+        assert (await post("publish", 409, **body))["code"] == "conflict"
+        assert (await post("load"))["scope"]["publish_blockers"] == ["legacy_panel_present"]
+    assert (await post("load"))["scope"]["can_publish"]
 
 
 async def check_receipt(client, headers, item, csrf, op_id, panels, workspace):
     session = {"platform_id": item["id"], "scene": "group", "stamp": item["stamp"], "csrf": csrf}
     loaded = (await client.post(API + "/load", headers=headers, json=session)).json()
     scope = loaded["scope"]
-    assert scope["operation_id"] == op_id and scope["state"] == "unknown"
     post = editor_api(client, headers, session)
-    for action in ("reserve", "release"):
-        await post(action, 409, confirm=True, version=scope["version"], revision=2)
-
-    checked = await post("reconcile", revision=2, version=scope["version"],
-                         operation_id="ignored", panel_id="unrelated")
     if item["id"] == "hook":
+        assert scope["operation_id"] == op_id and scope["state"] == "unknown"
+        for action in ("reserve", "release"):
+            await post(action, 409, confirm=True, version=scope["version"], revision=2)
+        checked = await post("reconcile", revision=2, version=scope["version"],
+                             operation_id="ignored", panel_id="unrelated")
         assert checked["state"] == "unknown" and checked["operation_id"] == op_id
         again = await post("reconcile", revision=2, version=checked["version"])
         assert again["state"] == "unknown" and again["operation_id"] == op_id
         return
 
-    assert checked["state"] == "synced" and not checked["operation_id"]
-    original_remark = panels["0001"]["panel"]["remark"]
-    panels["0001"]["panel"]["remark"] = "external change"
-    scope = await post("reconcile", revision=2, version=checked["version"])
-    assert scope["state"] == "panel_drift" and not scope["can_release"]
-    panels["0001"]["panel"]["remark"] = original_remark
-    restored = await post("reconcile", revision=2, version=scope["version"])
-    assert restored["state"] == "synced"
-    draft = loaded["draft"]
-    draft["intent"]["menu_only"] = True
-    plan = await post("preview", draft=draft, revision=2)
-    saved = await post("save", draft=draft, revision=2, confirm=True, preview_id=plan["preview_id"])
-    assert saved["revision"] == 3
-    await post("reserve", confirm=True, revision=3, version=restored["version"])
+    assert scope["state"] == "synced" and scope["has_panel"] and not scope["operation_id"]
     instance = await workspace.resolve(item["id"], item["stamp"])
     store = workspace.store
-    update = begin_operation(store, instance, "group", store.scope(instance, "group"))
-    result = await workspace.native.update_panel(
-        workspace._ref(instance), update["panel_id"], update["canonical"]["panel"],
-        operation_id=update["pending"]["op_id"],
-    )
-    assert result["version"] == 2
-    checked = await post("reconcile", revision=3, version=update["version"])
-    assert checked["state"] == "synced" and checked["operation_id"] is None
-    assert store.scope(instance, "group")["previous"] == update["canonical"]
+    original_remark = panels["0001"]["panel"]["remark"]
+    assert store.scope(instance, "group")["panel_id"] == "0001"
+    draft = loaded["draft"]
+    draft["intent"]["menu_only"] = True
+    current = {"revision": 2, "version": scope["version"]}
+
+    async def revise(selection):
+        draft["selection"] = selection
+        plan = await post("preview", draft=draft, revision=current["revision"])
+        saved = await post("save", draft=draft, revision=current["revision"], confirm=True,
+                           preview_id=plan["preview_id"])
+        reserved = await post("reserve", confirm=True, revision=saved["revision"], version=current["version"])
+        assert reserved["state"] == "reserved" and reserved["can_publish"] and reserved["has_panel"]
+        current.update(revision=saved["revision"], version=reserved["version"])
+        return reserved
+
+    reserved = await revise(draft["selection"])
+    panels["0001"]["panel"]["remark"] = "external change"
+    paused = await post("publish", **publish_body(reserved, current["revision"]))
+    assert paused["state"] == "panel_drift" and not paused["can_publish"] and paused["has_panel"]
+    panels["0001"]["panel"]["remark"] = original_remark
+    restored = await post("reconcile", revision=current["revision"], version=paused["version"])
+    assert restored["state"] == "reserved" and restored["can_publish"]
+    current["version"] = restored["version"]
+    updated = await post("publish", **publish_body(await revise({"mode": "custom", "selected": []}),
+                                                   current["revision"]))
+    assert updated["state"] == "synced" and updated["operation_id"] is None and updated["has_panel"]
+    current["version"] = updated["version"]
+    assert panels["0001"]["version"] == 2
+    previous = store.scope(instance, "group")["previous"]
+    assert previous["panel"]["remark"] == original_remark
+    assert [item["name"] for item in previous["panel"]["items"]] == ["/v2menu"]
+    unchanged = await post("publish", **publish_body(await revise({"mode": "custom", "selected": []}),
+                                                     current["revision"]))
+    assert unchanged["state"] == "synced" and unchanged["has_panel"]
 
 
 @pytest.mark.asyncio
@@ -363,19 +411,38 @@ async def test_real_host(monkeypatch):
                     assert (await client.get(path + file)).status_code == 200
                 boot = (await client.get(API + "/bootstrap", headers=headers)).json()
                 assert {i["id"] for i in boot["instances"]} == seen
+                sessions = {}
                 for item in boot["instances"]:
                     name = item["id"]
                     session = {"csrf": boot["csrf"], "stamp": item["stamp"], "platform_id": name, "scene": "group"}
+                    sessions[name] = session
                     await exercise_editor(client, headers, session, name, path)
                 assert not any(method != "GET" for method, path in calls if path.startswith("/v2/panels"))
                 plugin = lifecycle.star_context.get_registered_star(NAME).star_cls
                 workspace = plugin.workspace
                 attempts = {}
-                for instance in await workspace.instances():
-                    attempts[instance.platform_id] = await seed_receipt(workspace, instance)
+                for name, session in sessions.items():
+                    scope = (await client.post(API + "/load", headers=headers, json=session)).json()["scope"]
+                    assert scope["state"] == "reserved" and scope["can_publish"] is False
+                    await publish_gates(client, headers, session, scope, 2, lifecycle)
+                created = editor_api(client, headers, sessions["ws"])
+                synced = await created("publish", **publish_body((await created("load"))["scope"], 2))
+                assert synced["state"] == "synced" and synced["has_panel"] and synced["operation_id"] is None
+                assert calls.count(("POST", "/v2/panels")) == 1
+                hook = editor_api(client, headers, sessions["hook"])
+                if os.environ.get("PANEL_BROWSER"):
+                    from browser import exercise_browser
+
+                    await exercise_browser(client, headers, path, None, "publish", fail_publish=True)
+                    unknown = (await hook("load"))["scope"]
+                else:
+                    unknown = await hook("publish", **publish_body((await hook("load"))["scope"], 2))
+                assert unknown["state"] == "unknown" and calls.count(("POST", "/v2/panels")) == 2
+                attempts["hook"] = unknown["operation_id"]
                 del workspace, plugin
                 assert (Path("/work/data/plugin_data") / NAME / "panels.sqlite3").is_file()
                 assert (await lifecycle.plugin_manager.reload(NAME))[0]
+                session = sessions["hook"]
                 stale = await client.post(API + "/load", headers=headers, json=session)
                 assert stale.status_code == 403
                 after = (await client.get(API + "/bootstrap", headers=headers)).json()
@@ -384,7 +451,7 @@ async def test_real_host(monkeypatch):
                 assert loaded.json()["revision"] == 2
                 workspace = lifecycle.star_context.get_registered_star(NAME).star_cls.workspace
                 for item in after["instances"]:
-                    await check_receipt(client, headers, item, after["csrf"], attempts[item["id"]], panels, workspace)
+                    await check_receipt(client, headers, item, after["csrf"], attempts.get(item["id"]), panels, workspace)
                 assert calls.count(("POST", "/v2/panels")) == 2
                 hook_ref = next(item for item in after["instances"] if item["id"] == "hook")
                 hook_body = dict(session, platform_id="hook", stamp=hook_ref["stamp"])
@@ -411,8 +478,8 @@ async def test_real_host(monkeypatch):
                     assert response.status_code == (200 if enabled else 403)
                 await lifecycle.plugin_manager.turn_off_plugin(NAME)
                 assert not any(route[0].startswith(f"/{NAME}/") for route in lifecycle.star_context.registered_web_apis)
-                print("Host", astrbot.__version__, "cold start, WS + signed webhook, export, import, save, reload, disable passed")
-                print("Fixture: 2 creates and 1 update; checks verified version, drift and unknown without replay")
+                print("Host", astrbot.__version__, "cold start, WS + signed webhook, export, import, save, publish, reload, disable passed")
+                print("Fixture: 2 creates and 1 update through POST /publish; gates, drift, version and unknown verified without replay")
         finally:
             await lifecycle.stop()
             remaining = set(asyncio.all_tasks()) - original
@@ -424,7 +491,7 @@ async def test_real_host(monkeypatch):
                 await session.close()
         assert calls.count(("POST", "/v2/panels")) == 2
         assert calls.count(("PUT", "/v2/panels/0001")) == 1
-        assert calls.count(("GET", "/v2/panels/0001")) == 4
+        assert calls.count(("GET", "/v2/panels/0001")) == 6
         assert set(calls) == {
             ("POST", "/app/getAppAccessToken"),
             ("GET", "/gateway/bot"), ("GET", "/gateway-session"),

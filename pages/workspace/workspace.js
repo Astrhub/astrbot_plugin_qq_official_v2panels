@@ -123,6 +123,43 @@ function allowScopeChange() {
   $("release").disabled = !approved || !current.scope.can_release;
 }
 
+function allowPublish() {
+  $("publish").disabled = dirty || !current.scope.can_publish || !$("approvePublish").checked;
+}
+
+const gates = {
+  panel_writes_disabled: "适配器尚未启用面板写入（panel_writes），请先在适配器中开启并应用。",
+  remote_menu_sync_enabled: "适配器已启用远端菜单同步，请先停用，避免旧同步覆盖手动发布的面板。",
+  legacy_panel_present: "适配器的旧托管仍记录着此场景的面板，请先在适配器中停用旧托管并核对。",
+  legacy_scope_enabled: "适配器的旧托管仍启用着某个场景，请先停用。",
+  unresolved_state: "适配器的旧托管有状态未决的面板，请先核对。",
+  pending_write: "适配器的旧托管有未完成的写入，请先核对。",
+  unconfirmed_manual_override: "适配器的旧托管有未确认的手动覆盖，请先确认。",
+  foreign_owner: "适配器旧托管的面板属于其他实例，请先核对归属。",
+  unresolved_legacy_op: "适配器账本中有未完成的旧面板同步，请先核对。",
+  legacy_status_unavailable: "适配器暂时不能提供旧托管状态，请检查适配器版本和服务状态后刷新。",
+  legacy_unmigratable: "适配器的旧托管状态尚不可迁移，请先核对。",
+};
+
+const publishResults = {
+  synced: ["已发布到 QQ，面板与草稿版本一致。", false],
+  unknown: ["发布结果未知，已保留操作 ID。请点击“核对状态”，不要重复发布。", true],
+  partial: ["发布只完成了一部分，已暂停。请人工核对 QQ 面板，不要重复发布。", true],
+  panel_drift: ["QQ 面板与本地记录不一致，已暂停发布。请先核对状态。", true],
+  failed: ["发布没有生效。可以重新预留当前草稿后再发布。", true],
+};
+
+function gateLabel(scope) {
+  if (scope.state === "foreign_owner") return "同一机器人的其他实例已预留此场景，不能在这里发布。";
+  const blocked = scope.publish_blockers || [];
+  if (blocked.length) return blocked.map(code => gates[code] || "适配器报告了阻断原因：" + code).join("\n");
+  if (scope.can_publish) return "发布条件已满足：适配器已启用面板写入，旧托管没有阻断。";
+  if (scope.operation_id || scope.state === "panel_drift") {
+    return "适配器门禁已通过，但当前场景有未决操作或面板差异。请先核对状态，核对完成前不能发布。";
+  }
+  return "适配器门禁已通过。预留当前草稿后即可发布。";
+}
+
 function renderScope(scope) {
   current.scope = scope;
   const labels = {
@@ -159,9 +196,15 @@ function renderScope(scope) {
   $("approveScope").checked = false;
   $("approveScope").disabled = dirty;
   allowScopeChange();
+  $("publishGate").textContent = gateLabel(scope);
+  $("publish").textContent = scope.has_panel ? "更新 QQ 面板" : "创建 QQ 面板";
+  $("approvePublish").checked = false;
+  $("approvePublish").disabled = dirty || !scope.can_publish;
+  allowPublish();
 }
 
 $("approveScope").onchange = allowScopeChange;
+$("approvePublish").onchange = allowPublish;
 for (const action of ["reserve", "release", "reconcile"]) {
   $(action).onclick = () => run(async () => {
     const body = {version: current.scope.version, revision: current.revision, confirm: $("approveScope").checked};
@@ -173,6 +216,23 @@ for (const action of ["reserve", "release", "reconcile"]) {
       reconcile: "核对完成，请查看场景预留状态。"}[action]);
   });
 }
+
+$("publish").onclick = () => run(async () => {
+  const confirmed = $("approvePublish").checked;
+  $("approvePublish").checked = false;
+  allowPublish();
+  status("正在发布到 QQ…");
+  const scope = await call("publish", {
+    version: current.scope.version, revision: current.revision, fingerprint: current.scope.fingerprint,
+    confirm_publish: confirmed,
+  });
+  renderScope(scope);
+  const waiting = scope.state === "failed" && scope.retry_at > Date.now() / 1000;
+  const [message, failed] = waiting ?
+    ["发布未发出，请按下方提示的时间稍后刷新后再重新预留。", true] :
+    publishResults[scope.state] || ["发布已结束，请查看场景预留状态。", true];
+  status(message, failed);
+});
 
 async function load() {
   $("editor").hidden = true;

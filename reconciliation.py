@@ -1,4 +1,4 @@
-"""Compare local panel reservations with public QQ receipts and read-only views."""
+"""Reconcile local panel reservations with adapter gates, QQ receipts and read-only views."""
 
 import math
 import time
@@ -6,8 +6,54 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 from uuid import uuid4
 
-from .catalog import MAX_ITEMS, check_ids, digest, identifier
+from .catalog import MAX_ITEMS, SCENES, check_ids, digest, identifier
 from .store import PanelStoreError, RevisionConflict
+
+PANEL_LIMIT = 20
+INVENTORY_LIMIT = 200
+STATUS_FIELDS = {"scene": str, "panel_writes": bool, "remote_menu_sync": bool}
+LEGACY_FIELDS = {
+    "state": str, "enabled": bool, "foreign_owner": bool, "has_panel": bool,
+    "has_pending": bool, "has_manual": bool, "migratable": bool,
+}
+BLOCKER_MESSAGES = {
+    "panel_writes_disabled": "适配器未启用面板写入。",
+    "remote_menu_sync_enabled": "适配器已启用远端菜单同步。",
+    "legacy_panel_present": "适配器旧托管仍记录着此场景的面板。",
+    "legacy_scope_enabled": "适配器旧托管仍启用着某个场景。",
+    "unresolved_state": "适配器旧托管有状态未决的面板。",
+    "pending_write": "适配器旧托管有未完成的写入。",
+    "unconfirmed_manual_override": "适配器旧托管有未确认的手动覆盖。",
+    "foreign_owner": "适配器旧托管的面板属于其他实例。",
+    "unresolved_legacy_op": "适配器账本中有未完成的旧面板同步。",
+    "legacy_status_unavailable": "适配器暂不能提供旧托管状态。",
+    "legacy_unmigratable": "适配器旧托管状态尚不可迁移。",
+}
+
+
+def _codes(value) -> bool:
+    return type(value) is list and all(type(item) is str and 0 < len(item) <= 64 for item in value)
+
+
+def validate_panel_status(raw, scene: str) -> dict:
+    """Accept only the complete public status document for exactly this scene."""
+    if (
+        type(raw) is not dict
+        or set(raw) != STATUS_FIELDS.keys() | {"legacy", "robot_legacy_migratable", "robot_legacy_blockers"}
+        or raw["scene"] != scene
+        or any(type(raw[field]) is not kind for field, kind in STATUS_FIELDS.items())
+        or type(raw["robot_legacy_migratable"]) is not bool
+        or not _codes(raw["robot_legacy_blockers"])
+    ):
+        raise PanelStoreError("适配器返回的旧托管状态不完整或场景不一致。")
+    legacy = raw["legacy"]
+    if (
+        type(legacy) is not dict or set(legacy) != LEGACY_FIELDS.keys() | {"blockers"}
+        or not legacy["state"] or not _codes(legacy["blockers"])
+        or any(type(legacy[field]) is not kind for field, kind in LEGACY_FIELDS.items())
+    ):
+        raise PanelStoreError("适配器返回的旧托管状态不完整。")
+    return raw
 
 
 def canonical(scene: str, intent: dict, items: list, remark: str) -> dict:
@@ -97,8 +143,8 @@ def _matches(detail, panel_id, expected, version=None) -> bool:
     return normalized == expected["panel"]["items"]
 
 
-async def _scene_count(native, ref, scene) -> int:
-    """List this scene for information only; matching content cannot establish ownership."""
+async def _list_scene_ids(native, ref, scene) -> set[str]:
+    """List one scene for information only; matching content cannot establish ownership."""
     cursor = None
     seen, ids = set(), set()
     for _ in range(8):
@@ -115,11 +161,28 @@ async def _scene_count(native, ref, scene) -> int:
         if page["is_end"]:
             if cursor not in (None, ""):
                 raise PanelStoreError("面板分页的结束标记与游标冲突。")
-            return len(ids)
+            return ids
         if type(cursor) is not str or not 0 < len(cursor) <= 4096 or cursor in seen:
             raise PanelStoreError("面板列表游标无效。")
         seen.add(cursor)
     raise PanelStoreError("面板列表分页超过上限。")
+
+
+async def _scene_count(native, ref, scene) -> int:
+    return len(await _list_scene_ids(native, ref, scene))
+
+
+async def robot_panel_count(native, ref) -> int:
+    """Count every remote panel of this robot across all four scenes."""
+    ids = set()
+    for scene in SCENES:
+        found = await _list_scene_ids(native, ref, scene)
+        if ids & found:
+            raise PanelStoreError("面板列表中有重复 ID。")
+        ids |= found
+        if len(ids) > INVENTORY_LIMIT:
+            raise PanelStoreError("面板列表超过安全上限。")
+    return len(ids)
 
 
 def _retry_at(error, now):
@@ -150,7 +213,16 @@ async def _detail(native, ref, panel_id):
         raise
 
 
-async def _receipt(native, ref, state) -> dict:
+def _refused_before_ledger(write_error) -> bool:
+    """A missing ledger row proves a rejection only when the adapter never accepted the operation ID."""
+    return (
+        getattr(write_error, "phase", None) == "not_sent"
+        and getattr(write_error, "operation_id", None) is None
+        and type(getattr(write_error, "code", None)) is str and bool(write_error.code)
+    )
+
+
+async def _receipt(native, ref, state, write_error=None) -> dict:
     pending = state["pending"]
     unresolved = {"state": "unknown", "error": "unconfirmed"}
     try:
@@ -158,6 +230,9 @@ async def _receipt(native, ref, state) -> dict:
     except Exception as exc:
         if getattr(exc, "code", None) != "operation_not_found":
             raise
+        if write_error is not None and _refused_before_ledger(write_error):
+            error = {"code": write_error.code, "retry_after": getattr(write_error, "retry_after", None)}
+            return {"state": "failed", "pending": None, "error": "not_sent", "retry_at": _retry_at(error, time.time())}
         return unresolved
     panel_id = state["panel_id"]
     context = {"method": "POST", "path": "/v2/panels"}
@@ -196,6 +271,14 @@ async def _receipt(native, ref, state) -> dict:
         "state": "synced", "panel_id": panel_id, "previous": state["canonical"],
         "pending": None, "error": None, "retry_at": None,
     }
+
+
+async def settle_write(native, ref, state, write_error) -> dict:
+    """Settle a sent write through the adapter ledger; a failed read-back keeps the operation pending."""
+    try:
+        return await _receipt(native, ref, state, write_error)
+    except Exception:
+        return {"state": "unknown", "error": "unconfirmed"}
 
 
 async def reconcile(native, ref, scene: str, state: dict, imported: dict | None) -> dict:

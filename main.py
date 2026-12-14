@@ -1,4 +1,4 @@
-"""Manage QQ V2 command-panel drafts without publishing remote resources."""
+"""Manage QQ V2 command-panel drafts and publish a reserved panel after explicit admin confirmation."""
 
 from __future__ import annotations
 

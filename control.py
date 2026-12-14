@@ -13,10 +13,11 @@ from astrbot.api.web import json_response, request
 
 from .catalog import CatalogError
 from .migration import MAX_SNAPSHOT, SnapshotRejected, parse_snapshot
-from .store import PanelStoreError, RevisionConflict
+from .store import PanelStoreError, PanelWriteDisabled, RevisionConflict
 
 NAME = "astrbot_plugin_qq_official_v2panels"
-ROUTES = ("bootstrap", "load", "preview", "save", "import", "reserve", "release", "reconcile")
+ROUTES = ("bootstrap", "load", "preview", "save", "import", "reserve", "release", "reconcile", "publish")
+SLOW_ROUTES = {"publish", "reconcile"}
 HEADERS = {"Cache-Control": "no-store"}
 
 
@@ -70,7 +71,7 @@ class Control:
             workspace = self.plugin.workspace
             if workspace is None:
                 return error("not_ready", "适配器尚未就绪，请检查版本和服务绑定。", 503)
-            async with asyncio.timeout(15):
+            async with asyncio.timeout(30 if operation in SLOW_ROUTES else 15):
                 if operation == "bootstrap":
                     instances = await workspace.instances()
                     result = {
@@ -102,11 +103,13 @@ class Control:
                             return error("confirmation_required", "请确认导入四个场景。", 400)
                         snapshot = parse_snapshot(body.get("snapshot"))
                         result = workspace.store.import_snapshot(instance, snapshot)
-                    elif operation in {"reserve", "release", "reconcile"}:
+                    elif operation in {"reserve", "release", "reconcile", "publish"}:
                         result = await workspace.coordinate(instance, scene, operation, body)
                     else:
                         result = await workspace.preview(instance, scene, body, save=operation == "save")
             return json_response(result, headers=HEADERS)
+        except PanelWriteDisabled as exc:
+            return error("panel_writes_disabled", str(exc), 403)
         except RevisionConflict as exc:
             return error("conflict", str(exc), 409)
         except (CatalogError, SnapshotRejected) as exc:

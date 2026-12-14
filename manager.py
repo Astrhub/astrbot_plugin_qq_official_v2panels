@@ -1,5 +1,6 @@
-"""Read live QQ service data and coordinate local editing."""
+"""Read live QQ service data, coordinate local editing and publish reserved panels."""
 
+import asyncio
 import time
 from collections import Counter
 
@@ -13,10 +14,24 @@ from .catalog import (
     digest,
     project_catalog,
 )
-from .reconciliation import reconcile, reservable, reservation
-from .store import Instance, PanelStore, PanelStoreError, RevisionConflict
+from .reconciliation import (
+    BLOCKER_MESSAGES,
+    PANEL_LIMIT,
+    _detail,
+    _matches,
+    begin_operation,
+    canonical,
+    reconcile,
+    reservable,
+    reservation,
+    robot_panel_count,
+    settle_write,
+    validate_panel_status,
+)
+from .store import Instance, PanelStore, PanelStoreError, PanelWriteDisabled, RevisionConflict
 
 PLATFORMS = ("qq_official_v2", "qq_official_v2_webhook")
+STATUS_UNAVAILABLE = {"service_stopped", "extension_storage_unavailable"}
 
 
 class PanelManager:
@@ -72,6 +87,56 @@ class PanelManager:
             "owner_token": self._token,
         }
 
+    async def _panel_status(self, instance: Instance, scene: str, *, strict: bool = False):
+        """Read the adapter's live gate state; only a lenient read may report it as unavailable."""
+        ref = self._ref(instance)
+        if self.extension is None or not hasattr(self.extension, "panel_status"):
+            return self._status_unavailable(strict)
+        try:
+            raw = await self.extension.panel_status(ref, scene)
+        except (AttributeError, NotImplementedError):
+            return self._status_unavailable(strict)
+        except Exception as exc:
+            if not strict and getattr(exc, "code", None) in STATUS_UNAVAILABLE:
+                return None
+            raise
+        return validate_panel_status(raw, scene)
+
+    @staticmethod
+    def _status_unavailable(strict: bool):
+        if strict:
+            raise PanelStoreError("适配器不支持实时旧托管状态核验，已暂停发布。")
+        return None
+
+    def _publish_blockers(self, instance: Instance, scene: str, coord) -> list[str]:
+        blockers = set()
+        if coord is None:
+            blockers.add("legacy_status_unavailable")
+        else:
+            if not coord["panel_writes"]:
+                blockers.add("panel_writes_disabled")
+            if coord["remote_menu_sync"]:
+                blockers.add("remote_menu_sync_enabled")
+            if not coord["robot_legacy_migratable"]:
+                blockers.update(coord["robot_legacy_blockers"] or ["legacy_unmigratable"])
+            if coord["legacy"]["has_panel"]:
+                blockers.add("legacy_panel_present")
+        snapshot = self.store.imported_snapshot(instance)
+        if snapshot and snapshot["managed_panels"][scene]["panel_id"]:
+            blockers.add("legacy_panel_present")
+        return sorted(blockers)
+
+    async def _gate(self, instance: Instance, scene: str) -> dict:
+        coord = await self._panel_status(instance, scene, strict=True)
+        blockers = self._publish_blockers(instance, scene, coord)
+        if "panel_writes_disabled" in blockers:
+            raise PanelWriteDisabled("适配器未启用面板写入，请先在适配器中开启 panel_writes 并应用。")
+        if blockers:
+            raise RevisionConflict("发布前检查未通过：" + "".join(
+                BLOCKER_MESSAGES.get(code, "适配器报告了阻断原因：" + code + "。") for code in blockers
+            ))
+        return coord
+
     async def _catalogs(self, instance: Instance, scene: str, targets: list[str]) -> list[dict]:
         ref = self._ref(instance)
         if targets:
@@ -103,6 +168,9 @@ class PanelManager:
             catalogs[catalog["version"]] = catalog
         return list(catalogs.values())
 
+    async def _view(self, instance: Instance, scene: str, revision: int, state: dict) -> dict:
+        return self._summary(instance, scene, revision, state, await self._panel_status(instance, scene))
+
     async def load(self, instance: Instance, scene: str) -> dict:
         if scene not in SCENES:
             raise CatalogError("场景无效。")
@@ -115,7 +183,7 @@ class PanelManager:
             "draft": draft["body"],
             "revision": draft["revision"],
             "confirmed": list(draft["bindings"]),
-            "scope": self._summary(instance, scene, draft["revision"], self.store.scope(instance, scene)),
+            "scope": await self._view(instance, scene, draft["revision"], self.store.scope(instance, scene)),
         }
 
     async def preview(self, instance: Instance, scene: str, body: dict, *, save=False) -> dict:
@@ -140,24 +208,33 @@ class PanelManager:
             "items": plan["items"],
             "preview_id": stamp,
             "revision": revision,
-            "scope": self._summary(instance, scene, revision, self.store.scope(instance, scene)),
+            "scope": await self._view(instance, scene, revision, self.store.scope(instance, scene)),
             "changed": [
                 key for key, value in plan["bindings"].items()
                 if current["bindings"].get(key) != value
             ],
         }
 
-    def _summary(self, instance: Instance, scene: str, revision: int, state: dict) -> dict:
+    def _summary(self, instance: Instance, scene: str, revision: int, state: dict, coord=None) -> dict:
         if state["owner"] not in (None, instance.platform_id):
             return {"state": "foreign_owner", "version": state["version"]}
         confirmed = self.store.confirmed_plan(instance, scene, revision)
         editable = reservable(state)
+        blockers = self._publish_blockers(instance, scene, coord)
         return {
             "state": state.get("state", "free"), "version": state["version"],
             "revision": state.get("revision"), "error": state.get("error"),
             "operation_id": (state.get("pending") or {}).get("op_id"),
             "checked": state.get("checked"), "retry_at": state.get("retry_at"),
             "observation": state.get("observation"), "count": state.get("count"),
+            "fingerprint": state.get("fingerprint"), "has_panel": bool(state.get("panel_id")),
+            "panel_writes": bool(coord and coord["panel_writes"]),
+            "publish_blockers": blockers,
+            "can_publish": (
+                state["owner"] == instance.platform_id and state.get("state") == "reserved" and editable
+                and state.get("revision") == revision and bool(confirmed)
+                and confirmed == state.get("fingerprint") and not blockers
+            ),
             "can_reserve": editable and bool(confirmed) and (
                 revision != state.get("revision") or state.get("state") == "failed"
             ),
@@ -168,7 +245,10 @@ class PanelManager:
         self._check()
         if scene not in SCENES:
             raise CatalogError("场景无效。")
-        if action != "reconcile" and body.get("confirm") is not True:
+        if action == "publish":
+            if body.get("confirm_publish") is not True:
+                raise CatalogError("请先勾选发布确认。")
+        elif action != "reconcile" and body.get("confirm") is not True:
             raise CatalogError("请确认本地预留操作。")
         if instance.robot in self._busy:
             raise RevisionConflict("该机器人正在核对面板，请稍后刷新。")
@@ -188,7 +268,9 @@ class PanelManager:
             or state["owner"] not in (None, instance.platform_id)
         ):
             raise RevisionConflict("草稿或预留已变更，或其他实例已预留该场景。")
-        summary = self._summary(instance, scene, revision, state)
+        if action == "publish":
+            return await self._publish(instance, scene, body, state, draft, revision)
+        summary = self._summary(instance, scene, revision, state, await self._panel_status(instance, scene))
         if action == "reserve" and summary["can_reserve"]:
             catalogs = await self._catalogs(instance, scene, draft["body"]["intent"]["targets"])
             plan = build_plan(catalogs, draft["body"])
@@ -208,6 +290,70 @@ class PanelManager:
         if action == "reconcile" and state["owner"] is None:
             if self.store.scope(instance, scene) != state or self.store.get_draft(instance, scene) != draft:
                 raise RevisionConflict("核对期间工作区已变更，请刷新。")
-            return summary | changes
+            return await self._view(instance, scene, revision, state) | changes
         saved = self.store.save_scope(instance, scene, state, changes, draft_revision=revision)
-        return self._summary(instance, scene, revision, saved)
+        return await self._view(instance, scene, revision, saved)
+
+    async def _record(self, instance: Instance, scene: str, before: dict, changes: dict, revision: int) -> dict:
+        """Save a remote check result without sending anything to QQ."""
+        await self.resolve(instance.platform_id, self.stamp(instance))
+        saved = self.store.save_scope(instance, scene, before, changes, draft_revision=revision)
+        return await self._view(instance, scene, revision, saved)
+
+    async def _publish(self, instance: Instance, scene: str, body: dict, state: dict, draft: dict,
+                       revision: int) -> dict:
+        fingerprint = state.get("fingerprint")
+        if (
+            state.get("state") != "reserved" or not reservable(state)
+            or state.get("revision") != revision
+            or type(body.get("fingerprint")) is not str or body["fingerprint"] != fingerprint
+            or not fingerprint or self.store.confirmed_plan(instance, scene, revision) != fingerprint
+        ):
+            raise RevisionConflict("请先预留当前草稿，再确认发布。")
+        ref = self._ref(instance)
+        target = state["canonical"]
+        await self._gate(instance, scene)
+        catalogs = await self._catalogs(instance, scene, draft["body"]["intent"]["targets"])
+        plan = build_plan(catalogs, draft["body"])
+        desired = canonical(scene, draft["body"]["intent"], plan["items"], target["panel"]["remark"])
+        if digest(plan) != fingerprint or desired != target:
+            raise RevisionConflict("目录、目标或指令来源已变更，请重新预览、保存并预留。")
+        if state["panel_id"] is None:
+            if await robot_panel_count(self.native, ref) >= PANEL_LIMIT:
+                raise RevisionConflict(f"该机器人四个场景的远端面板总数已达 {PANEL_LIMIT} 个上限，未自动删除旧面板。")
+        else:
+            previous = state.get("previous")
+            if type(previous) is not dict or (previous | {"panel": target["panel"]}) != target:
+                raise RevisionConflict("已有面板不能更换场景或目标。")
+            detail = await _detail(self.native, ref, state["panel_id"])
+            if not _matches(detail, state["panel_id"], previous):
+                return await self._record(instance, scene, state, {
+                    "state": "panel_drift", "resume_state": state.get("resume_state") or state["state"],
+                    "checked": time.time(),
+                }, revision)
+            if target == previous:
+                return await self._record(instance, scene, state, {
+                    "state": "synced", "error": None, "retry_at": None, "checked": time.time(),
+                }, revision)
+        await self.resolve(instance.platform_id, self.stamp(instance))
+        await self._gate(instance, scene)
+        pending_state = begin_operation(self.store, instance, scene, state)
+        op_id = pending_state["pending"]["op_id"]
+        try:
+            if pending_state["panel_id"] is None:
+                targets = {field: target[field] for field in ("group_openids", "user_openids") if field in target}
+                await self.native.create_panel(
+                    ref, scene, target["panel"], target_type=target["target_type"], operation_id=op_id, **targets
+                )
+            else:
+                await self.native.update_panel(ref, pending_state["panel_id"], target["panel"], operation_id=op_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as write_error:
+            changes = await settle_write(self.native, ref, pending_state, write_error)
+        else:
+            changes = await settle_write(self.native, ref, pending_state, None)
+        # The write already left; a draft saved meanwhile must not discard its confirmed receipt.
+        changes["checked"] = time.time()
+        saved = self.store.save_scope(instance, scene, pending_state, changes)
+        return await self._view(instance, scene, self.store.get_draft(instance, scene)["revision"], saved)

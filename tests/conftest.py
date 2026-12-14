@@ -75,3 +75,15 @@ def catalog():
             "system": True, "binding": "a" * 64,
         }],
     }
+
+
+@pytest.fixture
+def status():
+    return {
+        "scene": "group", "panel_writes": True, "remote_menu_sync": False,
+        "legacy": {
+            "state": "not_managed", "enabled": False, "foreign_owner": False, "has_panel": False,
+            "has_pending": False, "has_manual": False, "migratable": True, "blockers": [],
+        },
+        "robot_legacy_migratable": True, "robot_legacy_blockers": [],
+    }

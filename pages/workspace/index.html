@@ -11,7 +11,7 @@
 <body>
   <main>
     <header>
-      <div><h1>QQ 指令面板</h1><p>在本地编辑草稿和预留场景，不会发布到 QQ。</p></div>
+      <div><h1>QQ 指令面板</h1><p>草稿先保存在本地并预留场景；在适配器启用面板写入（panel_writes）并在此确认后，才会发布到 QQ。</p></div>
       <button id="refresh">刷新</button>
     </header>
     <p role="status" id="status" aria-live="polite">正在连接 AstrBot…</p>
@@ -59,12 +59,19 @@
             <p id="scopeState" aria-live="polite"></p>
             <p id="observation" hidden></p>
             <code id="operation" hidden></code>
-            <p>同一机器人每个场景只允许一个实例预留。核对时只读取 QQ 面板。</p>
+            <p>同一机器人每个场景只允许一个实例预留。核对只读取 QQ 面板，不会发布。</p>
             <div id="controls" hidden>
               <label class="check"><input type="checkbox" id="approveScope">确认修改本地预留，不发布到 QQ</label>
               <button id="reserve" disabled>预留当前版本</button>
               <button id="release" disabled>释放预留</button>
             </div>
+          </div>
+          <div id="publishBox">
+            <div class="section-title"><h2>发布到 QQ</h2></div>
+            <p id="publishGate" aria-live="polite"></p>
+            <label class="check"><input type="checkbox" id="approvePublish" disabled>确认把当前预留的草稿发布到 QQ</label>
+            <button class="primary" id="publish" disabled>创建 QQ 面板</button>
+            <p>发布前会再次核对适配器状态、指令目录和 QQ 面板。结果未知或只完成一部分时不会重发，请先核对状态。</p>
           </div>
         </section>
       </div>
