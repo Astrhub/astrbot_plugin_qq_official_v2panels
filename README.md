@@ -1,18 +1,68 @@
-# QQ 官方 V2 指令面板
+# QQ 官方 V2 指令面板插件 (astrbot_plugin_qq_official_v2panels)
 
-在 AstrBot 4.30.4 或更高版本中安装包含 [PR #57](https://github.com/Astrhub/astrbot_plugin_qq_official_v2adapter/pull/57) 的 QQ 官方 V2 适配器，启用机器人后，用 Dashboard 管理员账号打开「插件视图 → QQ 指令面板」。
+通过 AstrBot Dashboard 的「插件视图」管理 QQ 官方 V2 指令面板：选择指令、生成预览、预留场景、核对远端状态，并在管理员确认后发布到 QQ。
+> [!TIP]
+> 本插件依赖 [QQ 官方 V2 适配器](https://github.com/Astrhub/astrbot_plugin_qq_official_v2adapter)，需要先安装并配置适配器。
 
-发布到 QQ 需要适配器提供 `qq-extension.panel_status` 只读状态服务，即 v1.0.1 之后包含该服务的适配器版本。缺少该服务时，工作区仍可编辑、预留和核对，但会暂停发布并提示原因。
+## 环境要求
 
-选择实例和场景，按需添加、排序或移除指令。群聊和单聊可指定最多 20 个在当前机器人下有聊天记录的 OpenID。生成预览，核对指令及来源后保存。每个面板最多 20 项，包括末尾的 `v2menu`。要让聊天中的 `v2menu` 有响应，请另装 QQ 官方 V2 扩展。
+| 依赖 | 版本要求 | 说明 |
+| --- | --- | --- |
+| AstrBot | `>= 4.30.4` | Dashboard 管理员认证与 Plugin Pages |
+| QQ 官方 V2 适配器 | `>= 1.0.1, < 2` | 提供 `qq-extension`、`qq-events` 与 `qq-native` 服务；发布到 QQ 还需适配器提供 `qq-extension.panel_status` 只读状态服务 |
 
-## 场景预留与核对
+## 功能
+
+- 指令面板工作区：按实例和场景编辑指令选择，生成预览、确认保存草稿，并从适配器导入快照。
+- 场景预留与核对：每个场景预留当前草稿版本，核对 panel 状态、已导入旧面板和未决操作。
+- 远端发布：管理写入门禁通过后，创建或更新 QQ 面板；写入前核对目录、目标、数量和远端基线，写入后按账本与详情回读结算。
+- 写入保护：每次发布先登记操作 ID；结果未知、部分成功或回读不一致时保留记录，不自动重发。
+
+## 安装
+
+### 两种方式
+**插件市场**：搜索 `QQ 官方 V2 指令面板` 并安装。
+
+**链接安装**： 在 AstrBot 插件管理中选择“从 Git 仓库安装”，输入：
+
+   ```text
+   https://github.com/Astrhub/astrbot_plugin_qq_official_v2panels
+   ```
+
+安装并启用适配器与本插件后，使用 Dashboard 管理员账号打开「插件视图 → QQ 指令面板」。
+
+## 配置
+
+| 配置项 | 类型 | 默认值 | 说明 |
+| --- | --- | ---: | --- |
+| `enabled` | bool | `true` | 启用 QQ 指令面板工作区；关闭后不提供工作区入口 |
+
+发布到 QQ 还需要在适配器中开启 `panel_writes`（面板写入）并应用。只保存草稿不会改变远端面板。
+
+## 使用
+
+### 打开工作区
+
+1. 在 Dashboard 中使用管理员账号进入「插件视图 → QQ 指令面板」。
+2. 选择实例和场景，按需添加、排序或移除指令。群聊和 C2C 可指定最多 20 个在当前机器人下有聊天记录的 OpenID。
+3. 生成预览，核对指令及来源后保存草稿。每个面板最多 20 项，包括末尾的 `v2menu`。
+4. 导入快照时，快照不超过 1 MiB，确认导入四个场景后逐个预览并重新确认指令来源。
+
+要让聊天中的 `v2menu` 有响应，请另装 QQ 官方 V2 扩展插件。
+
+### 场景预留与核对
 
 保存草稿后，在「场景预留」中勾选确认，点击「预留当前版本」。同一 AppID 和环境下，每个场景只允许一个实例预留。修改草稿后需重新预留；释放预留会保留草稿。这些操作不会发布到 QQ。
 
 点击「核对状态」才会查询 QQ。工作区会统计该场景的面板数量；如果导入了旧面板，就按 ID 比对快照，不接管旧面板。若存在未决操作，工作区会核对适配器账本和面板详情。结果未知、部分成功或详情不一致时不能覆盖预留，也不会重发。
 
-## 发布到 QQ
+### 从适配器导入
+
+1. 在适配器控制台停用该实例各场景的面板托管和远端菜单同步（`remote_menu_sync`），先核对未完成的写入和手动覆盖。
+2. 在已登录的 Dashboard 所在站点访问 `GET /api/v1/plugins/extensions/astrbot_plugin_qq_official_v2adapter/panels/export?platform_id=<实例 ID>`，将响应保存为 JSON。
+3. 在对应实例的空工作区展开「从适配器导入快照」，选择文件（不超过 1 MiB），确认导入四个场景。逐个预览并重新确认指令来源。
+
+### 发布到 QQ
 
 1. 在适配器控制台停用该实例各场景的面板托管和远端菜单同步（`remote_menu_sync`），先核对未完成的写入和手动覆盖。
 2. 在适配器的扩展设置中开启 `panel_writes`（面板写入）并应用。只保存到草稿不会生效。
@@ -22,16 +72,17 @@
 
 每次写入都先在本地登记操作 ID，再经适配器账本发送，然后按账本结果和面板详情结算。结果未知、只完成一部分或回读失败时，工作区保留操作 ID，不会重发；点击「核对状态」会按原操作 ID 结算。只有账本明确记录请求未发出或被拒绝时，预留才回到可重新预留的失败状态。
 
-## 从适配器导入
-
-1. 停用原实例各场景的面板托管，核对未决写入和手动覆盖。
-2. 在已登录的 Dashboard 所在站点访问 `GET /api/v1/plugins/extensions/astrbot_plugin_qq_official_v2adapter/panels/export?platform_id=<实例 ID>`，将响应保存为 JSON。
-3. 在对应实例的空工作区展开「从适配器导入快照」，选择文件（不超过 1 MiB），确认导入四个场景。逐个预览并重新确认指令来源。
+## 数据与备份
 
 草稿、快照和预留记录保存在 `data/plugin_data/astrbot_plugin_qq_official_v2panels/panels.sqlite3`。停用插件后再备份或恢复数据库。若有未决操作，请保留本插件和适配器的账本，按原操作 ID 核对。
 
-## 隔离测试
+## 限制与排障
 
-在 Linux 上安装 bubblewrap，设置 `QQ_ADAPTER` 指向适配器仓库，`ASTRBOT_SOURCE` 指向 AstrBot 源码，`PYTHON_ENV` 指向装有宿主开发依赖的 Python 3.12 虚拟环境，然后运行 `bash scripts/test-isolated.sh -q`。
+- 适配器未提供 `qq-extension.panel_status` 时，工作区仍可编辑、预留和核对，但会暂停发布并提示原因。
+- `panel_writes` 关闭、存在旧托管或未决操作时，发布会被阻断且不会写入 QQ。
+- 结果未知、部分成功或回读不一致时不会自动重放；先点击「核对状态」按原操作 ID 结算。
+- 面板创建受每机器人的远端面板总量限制，发布不会自动删除旧面板。
 
-浏览器回归还需设置 `NODE_BIN`（Node 24 可执行文件）、`PLAYWRIGHT_CORE`（playwright-core 包目录）、`CHROMIUM_DIR`（包含 chrome-headless-shell 的目录）和 `BROWSER_RESULTS`（空的截图输出目录）。
+## 许可
+
+本项目使用 [AGPL-3.0](LICENSE)。
