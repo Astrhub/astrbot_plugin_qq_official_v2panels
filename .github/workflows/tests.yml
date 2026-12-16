@@ -1,0 +1,57 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      ref:
+        description: 要检出的提交或标签，留空则使用触发事件的默认引用
+        type: string
+        required: false
+        default: ""
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/checkout@v4
+        with:
+          repository: AstrBotDevs/AstrBot
+          ref: a5fc0afea9277c586f21d366b618a239c438451d
+          path: .host-source
+      - uses: actions/checkout@v4
+        with:
+          repository: Astrhub/astrbot_plugin_qq_official_v2adapter
+          ref: master
+          path: .adapter
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.11.25'
+      - name: Prepare sandbox runner
+        run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+          # ubuntu-24.04 restricts unprivileged userns; allow bwrap to set up netns loopback
+          printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n  include if exists <local/bwrap>\n}\n' | sudo tee /etc/apparmor.d/bwrap
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+      - name: Install host test dependencies (no project build hooks)
+        working-directory: .host-source
+        run: uv sync --group dev --no-install-project --python /usr/bin/python3.12
+      - name: Network-isolated panel tests
+        env:
+          QQ_ADAPTER: ${{ github.workspace }}/.adapter
+          ASTRBOT_SOURCE: ${{ github.workspace }}/.host-source
+          PYTHON_ENV: ${{ github.workspace }}/.host-source/.venv
+        run: bash scripts/test-isolated.sh -q

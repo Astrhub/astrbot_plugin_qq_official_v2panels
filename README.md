@@ -9,7 +9,7 @@
 | 依赖 | 版本要求 | 说明 |
 | --- | --- | --- |
 | AstrBot | `>= 4.30.4` | Dashboard 管理员认证与 Plugin Pages |
-| QQ 官方 V2 适配器 | `>= 1.0.1, < 2` | 提供 `qq-extension`、`qq-events` 与 `qq-native` 服务；发布到 QQ 还需适配器提供 `qq-extension.panel_status` 只读状态服务 |
+| QQ 官方 V2 适配器 | `>= 1.1.0, < 2` | 提供 `qq-extension`、`qq-events` 与 `qq-native` 服务；发布到 QQ 还需适配器提供 `qq-extension.panel_status` 只读状态服务 |
 
 ## 功能
 
