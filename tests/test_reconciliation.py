@@ -11,7 +11,7 @@ import pytest
 
 from astrbot_plugin_qq_official_v2panels.catalog import SCENES, build_plan, digest, project_catalog
 from astrbot_plugin_qq_official_v2panels.manager import PanelManager
-from astrbot_plugin_qq_official_v2panels.reconciliation import begin_operation, reservation, robot_panel_count
+from astrbot_plugin_qq_official_v2panels.reconciliation import _retry_at, begin_operation, reservation, robot_panel_count
 from astrbot_plugin_qq_official_v2panels.store import PanelStore, PanelStoreError, RevisionConflict
 
 
@@ -759,3 +759,38 @@ async def test_robot_lock_serializes_publishes_and_cancellation_keeps_pending(pu
     assert after == pending and not publisher._busy
     settled = await query(publisher, instance, after)
     assert settled["state"] == "synced" and native.create_panel.await_count == 1
+
+
+async def test_deleted_panel_detach_requires_recheck_and_preserves_draft(synced, instance, store):
+    publisher, state, _ = synced
+    native = publisher.native
+    missing = RuntimeError("missing")
+    missing.business_code = 40030006
+    original = native.get_panel.return_value
+    drifted = deepcopy(original)
+    drifted["panel"]["remark"] = "manual"
+    native.get_panel.return_value = drifted
+    drift = await query(publisher, instance, state)
+    assert drift["state"] == "panel_drift" and drift["observation"] is None and not drift["can_detach"]
+    with pytest.raises(RevisionConflict):
+        await query(publisher, instance, store.scope(instance, "group"), "detach")
+    native.get_panel.side_effect = missing
+    missing_drift = await query(publisher, instance, drift)
+    assert missing_drift["observation"] == "panel_missing" and missing_drift["can_detach"]
+    native.get_panel.side_effect = None
+    native.get_panel.return_value = original
+    restored = await query(publisher, instance, missing_drift, "detach")
+    assert restored["state"] == "synced" and restored["has_panel"] and not restored["can_detach"]
+    assert store.scope(instance, "group")["panel_id"] == "0001"
+    native.get_panel.side_effect = missing
+    missing_drift = await query(publisher, instance, store.scope(instance, "group"))
+    assert missing_drift["can_detach"]
+    detached = await query(publisher, instance, missing_drift, "detach")
+    assert detached["state"] == "free" and not detached["has_panel"] and not detached["can_detach"]
+    assert store.scope(instance, "group") == {"version": missing_drift["version"] + 1, "owner": None}
+    assert store.get_draft(instance, "group")["revision"] == 1
+
+
+def test_retry_at_clamps_and_parses_naive_dates():
+    assert _retry_at({"code": "connect_failed", "retry_after": "999999"}, 1000.0) == 4600.0
+    assert _retry_at({"code": "connect_failed", "retry_after": "Thu, 01 Jan 1970 01:00:00"}, 0.0) == 3600.0

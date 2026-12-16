@@ -5,7 +5,7 @@ from threading import Barrier
 import pytest
 
 from astrbot_plugin_qq_official_v2panels.migration import SnapshotRejected, parse_snapshot
-from astrbot_plugin_qq_official_v2panels.store import PanelStore, RevisionConflict
+from astrbot_plugin_qq_official_v2panels.store import PanelStore, PanelStoreError, RevisionConflict
 
 
 @pytest.mark.parametrize("patch", [
@@ -91,3 +91,19 @@ def test_two_connections_cannot_save_the_same_revision(tmp_path, store, instance
         futures = [pool.submit(edit) for _ in range(2)]
         assert {future.result() for future in futures} == {1, "conflict"}
     assert store.get_draft(instance, "group")["revision"] == 1
+
+
+def test_dismiss_legacy_snapshot_keeps_raw_record_and_closed_store_rejects(store, instance, snapshot):
+    intent = {"target_type": "all", "targets": [], "menu_only": False}
+    previous = {"scope": "group", "target_type": "all", "panel": {"items": [], "remark": "old"}}
+    snapshot["managed_panels"]["group"].update(
+        state="paused", platform_id=instance.platform_id, panel_id="0009", previous=previous, intent=intent,
+    )
+    store.import_snapshot(instance, snapshot)
+    assert store.has_active_legacy_snapshot(instance, "group")
+    store.dismiss_legacy_snapshot(instance, "group")
+    assert not store.has_active_legacy_snapshot(instance, "group")
+    assert store.imported_snapshot(instance) == snapshot
+    store.close()
+    with pytest.raises(PanelStoreError):
+        store.imported_snapshot(instance)

@@ -28,6 +28,17 @@ async function gate() {
     assert(await at("approvePublish").isDisabled());
     assert(await at("publish").isDisabled());
     assert.equal(await at("platform").inputValue(), "hook");
+    await page.route(/\/load$/, route => route.fulfill({
+      status: 503, contentType: "application/json",
+      body: JSON.stringify({status: "error", code: "unavailable", message: "目录读取失败"}),
+    }));
+    await at("scene").selectOption("c2c");
+    await status("目录读取失败");
+    assert.equal(await at("scene").inputValue(), "group");
+    assert(await at("scene").isVisible() && await at("scene").isEnabled());
+    await page.unroute(/\/load$/);
+    await at("refresh").click();
+    await frame.locator("#editor:enabled").waitFor();
     await frame.locator("summary").click();
     await at("file").setInputFiles({name:"export.json", mimeType:"application/json", buffer:Buffer.from(snapshot)});
     await at("approve").check();

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hmac
 import secrets
 from typing import Protocol
 
@@ -50,6 +52,8 @@ class QQV2Panels(Star):
         self._token: str | None = None
         self.store: PanelStore | None = None
         self.workspace: PanelManager | None = None
+        self.control = None
+        self._bind_lock = asyncio.Lock()
 
     @property
     def enabled(self) -> bool:
@@ -67,26 +71,38 @@ class QQV2Panels(Star):
             await self.terminate()
             raise
 
+    async def _clear_services(self) -> None:
+        self._challenge = self._token = None
+        if self.workspace is not None:
+            self.workspace.revoke()
+            self.workspace = None
+
     async def on_services_ready(self) -> None:
-        await self.on_services_lost()
-        meta = self.context.get_registered_star(NAME)
-        if self.store is None or meta is None or meta.star_cls is not self:
-            return
-        self._challenge = secrets.token_urlsafe(32)
-        try:
-            bound = await self.events.bind(meta.plugin_id, OWNER_SERVICE, self._challenge)
-            if bound and self._token and self.store is not None:
-                self.workspace = PanelManager(
-                    self.store, self.context, self.native, self.extension, self._token
-                )
-        finally:
-            self._challenge = self._token = None
+        async with self._bind_lock:
+            await self._clear_services()
+            meta = self.context.get_registered_star(NAME)
+            if self.store is None or meta is None or meta.star_cls is not self:
+                return
+            challenge = secrets.token_urlsafe(32)
+            self._challenge = challenge
+            try:
+                bound = await self.events.bind(meta.plugin_id, OWNER_SERVICE, challenge)
+                if bound and self._token and self.store is not None:
+                    self.workspace = PanelManager(
+                        self.store, self.context, self.native, self.extension, self._token
+                    )
+            finally:
+                if self._challenge == challenge:
+                    self._challenge = None
+                self._token = None
 
     async def accept_binding(self, challenge: str, token: str) -> bool:
         """Consume the current challenge and keep the owner token in memory only."""
         if (
             type(challenge) is not str
-            or challenge != self._challenge
+            or type(self._challenge) is not str
+            or not challenge.isascii()
+            or not hmac.compare_digest(challenge, self._challenge)
             or type(token) is not str
             or not token
         ):
@@ -96,14 +112,15 @@ class QQV2Panels(Star):
         return True
 
     async def on_services_lost(self) -> None:
-        self._challenge = self._token = None
-        if self.workspace is not None:
-            self.workspace.revoke()
-            self.workspace = None
+        async with self._bind_lock:
+            await self._clear_services()
 
     async def terminate(self) -> None:
-        await self.on_services_lost()
-        self.control.close()
-        if self.store is not None:
-            self.store.close()
-            self.store = None
+        async with self._bind_lock:
+            await self._clear_services()
+            if self.control is not None:
+                self.control.close()
+                self.control = None
+            if self.store is not None:
+                self.store.close()
+                self.store = None

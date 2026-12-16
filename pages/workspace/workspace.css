@@ -20,7 +20,10 @@ h1 { font-size: 24px; font-weight: 650; }
 h2 { font-size: 18px; font-weight: 650; }
 p, small, #revision { color: var(--muted); font-size: 14px; margin: 6px 0; }
 #status { padding: 10px 14px; margin: 18px 0; background: var(--tint); border-radius: 6px; }
-#status.error { color: #b3261e; background: #fff0ef; }
+#status.error {
+  color: var(--astrbot-color-error, #b3261e);
+  background: color-mix(in srgb, var(--astrbot-color-error, #b3261e) 12%, var(--surface));
+}
 dialog { border: 1px solid var(--line); background: var(--surface); color: var(--ink); border-radius: 12px; padding: 24px; }
 dialog::backdrop { background: #0b1c3059; }
 dialog p { margin: 12px 0 20px; }

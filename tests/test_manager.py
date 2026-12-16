@@ -108,6 +108,21 @@ async def test_check_each_target_on_preview_and_save(services, instance, draft):
         await manager.preview(instance, "group", body, save=True)
 
 
+async def test_duplicate_catalog_version_with_different_content_is_rejected(services, instance, draft, catalog):
+    manager, _, _ = services
+
+    async def duplicate(ref, scene, options):
+        result = deepcopy(catalog)
+        if options["unified_msg_origin"].endswith(":002"):
+            result["nodes"][0]["description"] = "changed"
+        return result
+
+    manager.extension.command_catalog = duplicate
+    draft["intent"].update(target_type="specific", targets=["001", "002"])
+    with pytest.raises(CatalogError, match="版本相同"):
+        await manager.preview(instance, "group", {"draft": draft, "revision": 0})
+
+
 async def test_reserve_requires_a_saved_live_preview_even_without_commands(services, instance, catalog, store, snapshot):
     manager, _, _ = services
     snapshot["settings"]["draft_panels"]["group"]["selected"] = []
@@ -282,11 +297,19 @@ async def test_imported_legacy_panel_blocks_publishing_without_remote_writes(ser
     )
     store.import_snapshot(instance, snapshot)
     reserved = await reserve_through(manager, instance, draft, revision=1)
-    assert reserved["publish_blockers"] == ["legacy_panel_present"] and not reserved["can_publish"]
+    assert reserved["publish_blockers"] == ["imported_legacy_panel_present"] and not reserved["can_publish"]
+    assert reserved["can_dismiss_legacy"]
+    request = {"confirm": True, "version": reserved["version"], "revision": reserved["revision"]}
+    status["legacy"]["has_panel"] = True
+    with pytest.raises(RevisionConflict, match="旧托管"):
+        await manager.coordinate(instance, "group", "dismiss_legacy", request)
     status["legacy"]["has_panel"] = False
-    with pytest.raises(RevisionConflict, match="旧托管仍记录着此场景的面板"):
+    with pytest.raises(RevisionConflict, match="旧快照"):
         await manager.coordinate(instance, "group", "publish", publish(reserved))
     no_writes(manager)
+    dismissed = await manager.coordinate(instance, "group", "dismiss_legacy", request)
+    assert dismissed["publish_blockers"] == [] and dismissed["can_publish"] and not dismissed["can_dismiss_legacy"]
+    assert store.imported_snapshot(instance) == snapshot
     assert "0009" not in str(await manager.load(instance, "group"))
 
 
