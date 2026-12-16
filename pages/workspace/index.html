@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QQ 指令面板</title>
+  <link rel="stylesheet" href="./workspace.css">
+  <script src="/api/plugin/page/bridge-sdk.js"></script>
+  <script defer src="./workspace.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div><h1>QQ 指令面板</h1><p>草稿先保存在本地并预留场景；在适配器启用面板写入（panel_writes）并在此确认后，才会发布到 QQ。</p></div>
+      <button id="refresh">刷新</button>
+    </header>
+    <p role="status" id="status" aria-live="polite">正在连接 AstrBot…</p>
+    <fieldset id="editor" disabled hidden>
+      <section class="filters">
+        <label>机器人实例<select id="platform"></select></label>
+        <label>场景<select id="scene">
+          <option value="group">群聊</option><option value="c2c">单聊</option>
+          <option value="channel">文字子频道</option><option value="dm">频道私信</option>
+        </select></label>
+        <label>生效范围<select id="scope">
+          <option value="all">全部</option><option value="specific">指定目标</option>
+        </select></label>
+      </section>
+      <label id="targetRow" hidden>目标 OpenID（每行一个，最多 20 个）
+        <textarea id="targets" rows="3" spellcheck="false"></textarea>
+      </label>
+      <div class="columns">
+        <section>
+          <div class="section-title"><h2>选择指令</h2><span id="revision"></span></div>
+          <select id="mode" aria-label="指令模式">
+            <option value="custom">自定义指令</option>
+            <option value="default">默认系统指令</option>
+            <option value="menu">仅菜单入口</option>
+          </select>
+          <p>末项固定为 v2menu，聊天响应需启用 QQ 官方 V2 扩展。</p>
+          <div id="custom">
+            <div class="section-title"><strong id="count"></strong><button id="clear">清空选择</button></div>
+            <ol id="selected"></ol>
+            <input id="search" type="search" aria-label="搜索指令" placeholder="搜索指令或说明">
+            <div id="choices"></div>
+          </div>
+        </section>
+        <section id="review">
+          <div class="section-title"><h2>本地预览</h2><button id="preview">生成预览</button></div>
+          <p id="hint"></p>
+          <ol id="items"></ol>
+          <label class="check"><input type="checkbox" id="confirm" disabled>确认预览中的指令、顺序及来源</label>
+          <button class="primary" id="save" disabled>保存本地草稿</button>
+          <div id="reservation">
+            <div class="section-title">
+              <h2>场景预留</h2>
+              <button id="reconcile" title="只读查询 QQ，不会发布或接管面板">核对状态</button>
+            </div>
+            <p id="scopeState" aria-live="polite"></p>
+            <p id="observation" hidden></p>
+            <code id="operation" hidden></code>
+            <p>同一机器人每个场景只允许一个实例预留。核对只读取 QQ 面板，不会发布。</p>
+            <div id="controls" hidden>
+              <label class="check"><input type="checkbox" id="approveScope">确认修改本地预留，不发布到 QQ</label>
+              <button id="reserve" disabled>预留当前版本</button>
+              <button id="release" disabled>释放预留</button>
+            </div>
+          </div>
+          <div id="publishBox">
+            <div class="section-title"><h2>发布到 QQ</h2></div>
+            <p id="publishGate" aria-live="polite"></p>
+            <label class="check"><input type="checkbox" id="approvePublish" disabled>确认把当前预留的草稿发布到 QQ</label>
+            <button class="primary" id="publish" disabled>创建 QQ 面板</button>
+            <p>发布前会再次核对适配器状态、指令目录和 QQ 面板。结果未知或只完成一部分时不会重发，请先核对状态。</p>
+          </div>
+        </section>
+      </div>
+      <details>
+        <summary>从适配器导入快照</summary>
+        <p>选择管理员导出的 JSON 文件。仅可导入空工作区，旧绑定不会直接生效。</p>
+        <input type="file" id="file" accept=".json,application/json" aria-label="快照文件">
+        <label class="check"><input type="checkbox" id="approve">确认导入当前实例的四个场景，不接管旧面板</label>
+        <button id="import" disabled>导入快照</button>
+      </details>
+    </fieldset>
+  </main>
+  <dialog id="discard" aria-labelledby="question">
+    <form method="dialog">
+      <h2 id="question">放弃未保存的修改？</h2>
+      <p>已经保存到本地的草稿不会被删除。</p>
+      <button value="cancel" autofocus>继续编辑</button>
+      <button value="discard">放弃修改</button>
+    </form>
+  </dialog>
+</body>
+</html>

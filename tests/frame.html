@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>body {margin:0} iframe {display:block; width:100%; height:100vh; border:0}</style>
+<iframe sandbox="allow-scripts allow-forms allow-downloads" src="/view"></iframe>
+<script>
+  const frame = document.querySelector("iframe");
+  const channel = "astrbot-plugin-page";
+  const send = msg => frame.contentWindow.postMessage({channel, session: "test", ...msg}, "*");
+  addEventListener("message", async event => {
+    const req = event.data;
+    if (event.source !== frame.contentWindow || req.channel !== channel) return;
+    if (req.kind === "ready") return send({kind: "context", context: {isDark: false}});
+    if (req.kind !== "request" || !["api:get", "api:post"].includes(req.action)) return;
+    const url = "/api/v1/plugins/extensions/astrbot_plugin_qq_official_v2panels/" + encodeURIComponent(req.endpoint);
+    const res = await fetch(url, req.action === "api:get" ? {} : {
+      method: "POST", body: JSON.stringify(req.body), headers: {"Content-Type":"application/json"},
+    });
+    const data = await res.json();
+    send({kind: "response", requestId: req.requestId, ok: res.ok, data, error: data.message});
+  });
+</script>

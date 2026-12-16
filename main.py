@@ -1,4 +1,4 @@
-"""Manage QQ V2 command-panel drafts without publishing remote resources."""
+"""Manage QQ V2 command-panel drafts and publish a reserved panel after explicit admin confirmation."""
 
 from __future__ import annotations
 
@@ -15,12 +15,12 @@ from astrbot.api.star import (
     service_contract,
 )
 
+from .control import NAME, Control
 from .manager import PanelManager
 from .store import PanelStore
 
 
 PROVIDER = "astrhub/astrbot_plugin_qq_official_v2adapter"
-NAME = "astrbot_plugin_qq_official_v2panels"
 OWNER_SERVICE = "panel-owner"
 
 
@@ -51,31 +51,36 @@ class QQV2Panels(Star):
         self.store: PanelStore | None = None
         self.workspace: PanelManager | None = None
 
-    async def initialize(self):
-        """Create this plugin's data directory and attach public QQ services."""
-        self.context.service.provide((PanelOwner, self))
-        self.context.service.attach(self)
-        data_dir = StarTools.get_data_dir(NAME)
-        self.store = PanelStore(data_dir / "panels.sqlite3")
+    @property
+    def enabled(self) -> bool:
+        return self.config is None or self.config.get("enabled", True) is True
 
-    async def on_services_ready(self):
-        """Bind this plugin load to the provider without persisting the token."""
-        if self.store is None:
-            return
-        self._token = None
-        self.workspace = PanelManager(self.store, self.native, self.extension)
+    async def initialize(self) -> None:
+        self.control = Control(self)
+        try:
+            if self.enabled:
+                self.store = PanelStore(StarTools.get_data_dir(NAME) / "panels.sqlite3")
+                self.context.service.provide((PanelOwner, self))
+                self.context.service.attach(self)
+            self.control.register()
+        except Exception:
+            await self.terminate()
+            raise
+
+    async def on_services_ready(self) -> None:
+        await self.on_services_lost()
         meta = self.context.get_registered_star(NAME)
-        if meta is None or meta.star_cls is not self:
+        if self.store is None or meta is None or meta.star_cls is not self:
             return
         self._challenge = secrets.token_urlsafe(32)
         try:
-            if not await self.events.bind(
-                meta.plugin_id, OWNER_SERVICE, self._challenge
-            ):
-                self._token = None
-                return
+            bound = await self.events.bind(meta.plugin_id, OWNER_SERVICE, self._challenge)
+            if bound and self._token and self.store is not None:
+                self.workspace = PanelManager(
+                    self.store, self.context, self.native, self.extension, self._token
+                )
         finally:
-            self._challenge = None
+            self._challenge = self._token = None
 
     async def accept_binding(self, challenge: str, token: str) -> bool:
         """Consume the current challenge and keep the owner token in memory only."""
@@ -88,20 +93,17 @@ class QQV2Panels(Star):
             return False
         self._challenge = None
         self._token = token
-        if self.workspace is not None:
-            self.workspace.set_owner_token(token)
         return True
 
-    async def on_services_lost(self):
-        """Drop service bindings when the provider unloads or changes generation."""
-        self._challenge = None
-        self._token = None
+    async def on_services_lost(self) -> None:
+        self._challenge = self._token = None
         if self.workspace is not None:
-            self.workspace.set_owner_token(None)
+            self.workspace.revoke()
+            self.workspace = None
 
-    async def terminate(self):
-        """Close only this plugin's local store."""
+    async def terminate(self) -> None:
+        await self.on_services_lost()
+        self.control.close()
         if self.store is not None:
             self.store.close()
             self.store = None
-        self.workspace = None

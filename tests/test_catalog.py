@@ -1,91 +1,65 @@
+import copy
+
 import pytest
 
 from astrbot_plugin_qq_official_v2panels.catalog import (
-    CatalogError,
-    build_plan,
-    preview_plan,
+    CatalogError, MENU_ID, build_plan, check_draft, project_catalog,
 )
 
 
-def routed():
-    primary = {
-        "scene": "group",
-        "version": "v1",
-        "nodes": [
-            {
-                "id": "help",
-                "command": "help",
-                "description": "帮助",
-                "binding": "b-help",
-                "enabled": True,
-            },
-            {
-                "id": "panel",
-                "command": "v2menu",
-                "description": "菜单",
-                "kind": "panel_menu",
-                "enabled": True,
-            },
-        ],
-    }
-    variant = {
-        "scene": "group",
-        "version": "v2",
-        "nodes": [
-            {
-                "id": "help",
-                "command": "help",
-                "description": "帮助",
-                "binding": "b-help",
-                "enabled": True,
-            },
-            {
-                "id": "panel",
-                "command": "v2menu",
-                "description": "菜单",
-                "kind": "panel_menu",
-                "enabled": True,
-            },
-        ],
-    }
-    return {"scene": "group", "primary": primary, "variants": [primary, variant]}
+def test_preview_reserves_last_slot_and_shortens_only_description(catalog, draft):
+    catalog["nodes"][0].update(command="字" * 7, description="字" * 16 + "\n其余")
+    draft["selection"]["selected"].insert(0, MENU_ID)
+    plan = build_plan([project_catalog(catalog, "group")], draft)
+    assert [row["id"] for row in plan["items"]] == ["help", MENU_ID]
+    assert plan["items"][0]["desc"] == "字" * 15
+    assert plan["bindings"] == {"help": "a" * 64}
+    catalog["nodes"][0]["command"] += "x"
+    with pytest.raises(CatalogError, match="14"):
+        build_plan([project_catalog(catalog, "group")], draft)
+    draft["intent"]["menu_only"] = True
+    plan = build_plan([project_catalog(catalog, "group")], draft)
+    assert len(plan["items"]) == 1 and not plan["bindings"]
 
 
-def test_build_plan_is_local_and_fingerprinted():
-    plan = build_plan(routed(), ["help"], target_type="specific", targets=["group-1"])
-
-    assert plan["scene"] == "group"
-    assert plan["targets"] == ["group-1"]
-    assert plan["catalog_versions"] == ["v1", "v2"]
-    assert len(plan["fingerprint"]) == 64
-    assert preview_plan(plan)["items"] == [
-        {
-            "id": "help",
-            "command": "help",
-            "description": "帮助",
-            "enabled": True,
-        }
-    ]
-
-
-def test_panel_menu_requires_explicit_menu_only():
-    with pytest.raises(CatalogError, match="menu_only_required:panel"):
-        build_plan(routed(), ["panel"])
-
-    plan = build_plan(routed(), ["panel"], menu_only=True)
-    assert plan["menu_only"] is True
+@pytest.mark.parametrize("change", ["missing", "disabled", "prefix", "source", "menu"])
+def test_all_routes_must_agree(catalog, draft, change):
+    first = project_catalog(catalog, "group")
+    other = copy.deepcopy(first)
+    node = other["nodes"]["help"]
+    if change == "missing":
+        del other["nodes"]["help"]
+    elif change == "disabled":
+        node["enabled"] = False
+    elif change == "source":
+        node["binding"] = "b" * 64
+    elif change == "menu":
+        other["nodes"][MENU_ID]["command"] = "!v2menu"
+    else:
+        node["command"] = "!help"
+    with pytest.raises(CatalogError):
+        build_plan([first, other], draft)
 
 
-def test_conflicting_bindings_and_target_shapes_are_rejected():
-    changed = routed()
-    changed["variants"][1]["nodes"][0]["binding"] = "changed"
-    with pytest.raises(CatalogError, match="catalog_conflict:help"):
-        build_plan(changed, ["help"])
+def test_default_selection_counts_menu_in_limit(catalog, draft):
+    draft["selection"] = {"mode": "default", "selected": []}
+    node = catalog["nodes"][0]
+    catalog["nodes"] = [dict(node, id=str(i), command=str(i)) for i in range(20)]
+    with pytest.raises(CatalogError, match="20"):
+        build_plan([project_catalog(catalog, "group")], draft)
+    catalog["nodes"].pop()
+    assert len(build_plan([project_catalog(catalog, "group")], draft)["items"]) == 20
 
-    with pytest.raises(CatalogError, match="targets_not_allowed"):
-        build_plan(routed(), ["help"], targets=["group-1"])
 
-    with pytest.raises(CatalogError, match="targets_duplicate"):
-        build_plan(
-            routed(), ["help"], target_type="specific", targets=["group-1", "group-1"]
-        )
+@pytest.mark.parametrize("targets", [[], [123], [""], ["a", "a"], [str(i) for i in range(21)]])
+def test_invalid_target_lists(draft, targets):
+    draft["intent"].update(target_type="specific", targets=targets)
+    with pytest.raises(CatalogError):
+        check_draft("group", draft)
+
+
+@pytest.mark.parametrize("scene", ["channel", "dm"])
+def test_non_chat_scenes_are_global_only(draft, scene):
+    draft["intent"].update(target_type="specific", targets=["abc"])
+    with pytest.raises(CatalogError):
+        check_draft(scene, draft)
