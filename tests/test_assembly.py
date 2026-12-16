@@ -411,6 +411,14 @@ async def test_real_host(monkeypatch):
                     assert (await client.get(path + file)).status_code == 200
                 boot = (await client.get(API + "/bootstrap", headers=headers)).json()
                 assert {i["id"] for i in boot["instances"]} == seen
+                async def body_chunks():
+                    yield json.dumps({
+                        "csrf": boot["csrf"], "platform_id": boot["instances"][0]["id"],
+                        "stamp": boot["instances"][0]["stamp"], "scene": "group",
+                    }).encode()
+
+                streamed = await client.post(API + "/load", headers=headers, content=body_chunks())
+                assert streamed.status_code == 200
                 sessions = {}
                 for item in boot["instances"]:
                     name = item["id"]
