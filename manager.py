@@ -65,8 +65,8 @@ class PanelManager:
             cfg = matching[0]
             if cfg.get("type") not in PLATFORMS or cfg.get("enable") is not True:
                 continue
-            # The v1 adapter always normalizes legacy sandbox settings to production.
-            result.append(Instance(name, cfg.get("appid"), "production", ref["generation"]))
+            environment = ref.get("environment") or "production"
+            result.append(Instance(name, cfg.get("appid"), environment, ref["generation"]))
         return result
 
     @staticmethod
@@ -121,9 +121,8 @@ class PanelManager:
                 blockers.update(coord["robot_legacy_blockers"] or ["legacy_unmigratable"])
             if coord["legacy"]["has_panel"]:
                 blockers.add("legacy_panel_present")
-        snapshot = self.store.imported_snapshot(instance)
-        if snapshot and snapshot["managed_panels"][scene]["panel_id"]:
-            blockers.add("legacy_panel_present")
+        if self.store.has_active_legacy_snapshot(instance, scene):
+            blockers.add("imported_legacy_panel_present")
         return sorted(blockers)
 
     async def _gate(self, instance: Instance, scene: str) -> dict:
@@ -144,13 +143,17 @@ class PanelManager:
             if result.get("missing") != [] or result.get("observed") != targets:
                 raise CatalogError("目标没有当前机器人的有效聊天记录，请核对 OpenID。")
             kind = MessageType.GROUP_MESSAGE if scene == "group" else MessageType.FRIEND_MESSAGE
-            raw = []
-            for target in targets:
-                self._check()
-                origin = str(MessageSession(instance.platform_id, kind, target))
-                raw.append(await self.extension.command_catalog(
-                    ref, scene, {"unified_msg_origin": origin}
-                ))
+            semaphore = asyncio.Semaphore(4)
+
+            async def fetch(target):
+                async with semaphore:
+                    self._check()
+                    origin = str(MessageSession(instance.platform_id, kind, target))
+                    return await self.extension.command_catalog(
+                        ref, scene, {"unified_msg_origin": origin}
+                    )
+
+            raw = list(await asyncio.gather(*(fetch(target) for target in targets)))
         else:
             routed = await self.extension.routed_catalogs(ref, scene)
             if (
@@ -165,7 +168,10 @@ class PanelManager:
         catalogs = {}
         for item in raw:
             catalog = project_catalog(item, scene)
-            catalogs[catalog["version"]] = catalog
+            version = catalog["version"]
+            if version in catalogs and catalogs[version] != catalog:
+                raise CatalogError("适配器返回了版本相同但内容不同的目录。")
+            catalogs[version] = catalog
         return list(catalogs.values())
 
     async def _view(self, instance: Instance, scene: str, revision: int, state: dict) -> dict:
@@ -239,6 +245,15 @@ class PanelManager:
                 revision != state.get("revision") or state.get("state") == "failed"
             ),
             "can_release": editable and state["owner"] is not None and not state.get("panel_id"),
+            "can_detach": (
+                state["owner"] == instance.platform_id and not state.get("pending")
+                and bool(state.get("panel_id")) and state.get("state") == "panel_drift"
+                and state.get("observation") == "panel_missing"
+            ),
+            "can_dismiss_legacy": bool(
+                coord is not None and not coord["legacy"]["has_panel"]
+                and self.store.has_active_legacy_snapshot(instance, scene)
+            ),
         }
 
     async def coordinate(self, instance: Instance, scene: str, action: str, body: dict) -> dict:
@@ -270,6 +285,10 @@ class PanelManager:
             raise RevisionConflict("草稿或预留已变更，或其他实例已预留该场景。")
         if action == "publish":
             return await self._publish(instance, scene, body, state, draft, revision)
+        if action == "detach":
+            return await self._detach(instance, scene, state, revision)
+        if action == "dismiss_legacy":
+            return await self._dismiss_legacy(instance, scene, state, revision)
         summary = self._summary(instance, scene, revision, state, await self._panel_status(instance, scene))
         if action == "reserve" and summary["can_reserve"]:
             catalogs = await self._catalogs(instance, scene, draft["body"]["intent"]["targets"])
@@ -280,8 +299,10 @@ class PanelManager:
         elif action == "release" and summary["can_release"]:
             changes = None
         elif action == "reconcile":
-            snapshot = self.store.imported_snapshot(instance)
-            imported = snapshot["managed_panels"][scene] if snapshot else None
+            imported = None
+            if self.store.has_active_legacy_snapshot(instance, scene):
+                snapshot = self.store.imported_snapshot(instance)
+                imported = snapshot["managed_panels"][scene]
             changes = await reconcile(self.native, self._ref(instance), scene, state, imported)
             changes["checked"] = time.time()
         else:
@@ -293,6 +314,41 @@ class PanelManager:
             return await self._view(instance, scene, revision, state) | changes
         saved = self.store.save_scope(instance, scene, state, changes, draft_revision=revision)
         return await self._view(instance, scene, revision, saved)
+
+    async def _detach(self, instance: Instance, scene: str, state: dict, revision: int) -> dict:
+        summary = self._summary(instance, scene, revision, state)
+        if not summary["can_detach"]:
+            raise RevisionConflict("只有远端已删除且没有未决操作的已预留面板才能解绑。")
+        ref = self._ref(instance)
+        detail = await _detail(self.native, ref, state["panel_id"])
+        if detail is None:
+            await self.resolve(instance.platform_id, self.stamp(instance))
+            saved = self.store.save_scope(instance, scene, state, None, draft_revision=revision)
+            return await self._view(instance, scene, revision, saved)
+        changes = {
+            "observation": None,
+            "checked": time.time(),
+        }
+        if _matches(detail, state["panel_id"], state["previous"]):
+            changes.update(state=state.get("resume_state") or state["state"], resume_state=None)
+        else:
+            changes.update(
+                state="panel_drift",
+                resume_state=state.get("resume_state") or state["state"],
+            )
+        await self.resolve(instance.platform_id, self.stamp(instance))
+        saved = self.store.save_scope(instance, scene, state, changes, draft_revision=revision)
+        return await self._view(instance, scene, revision, saved)
+
+    async def _dismiss_legacy(self, instance: Instance, scene: str, state: dict, revision: int) -> dict:
+        if not self.store.has_active_legacy_snapshot(instance, scene):
+            raise RevisionConflict("没有需要解除的本地旧快照阻断。")
+        coord = await self._panel_status(instance, scene, strict=True)
+        if coord["legacy"]["has_panel"]:
+            raise RevisionConflict("适配器的旧托管仍记录着此场景的面板，请先在适配器中停用旧托管并核对。")
+        await self.resolve(instance.platform_id, self.stamp(instance))
+        self.store.dismiss_legacy_snapshot(instance, scene)
+        return self._summary(instance, scene, revision, state, coord)
 
     async def _record(self, instance: Instance, scene: str, before: dict, changes: dict, revision: int) -> dict:
         """Save a remote check result without sending anything to QQ."""
@@ -329,11 +385,12 @@ class PanelManager:
             if not _matches(detail, state["panel_id"], previous):
                 return await self._record(instance, scene, state, {
                     "state": "panel_drift", "resume_state": state.get("resume_state") or state["state"],
+                    "observation": "panel_missing" if detail is None else None,
                     "checked": time.time(),
                 }, revision)
             if target == previous:
                 return await self._record(instance, scene, state, {
-                    "state": "synced", "error": None, "retry_at": None, "checked": time.time(),
+                    "state": "synced", "error": None, "retry_at": None, "observation": None, "checked": time.time(),
                 }, revision)
         await self.resolve(instance.platform_id, self.stamp(instance))
         await self._gate(instance, scene)

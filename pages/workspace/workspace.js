@@ -4,6 +4,7 @@ const $ = id => document.getElementById(id);
 const bridge = window.AstrBotPluginView;
 let boot, current, draft, previewId;
 let dirty = false;
+let selection;
 
 function status(message, error = false) {
   $("status").textContent = message;
@@ -23,21 +24,38 @@ async function mayDiscard() {
 
 async function run(action) {
   if ($("refresh").disabled) return;
-  $("editor").disabled = $("refresh").disabled = true;
+  $("editor").disabled = $("platform").disabled = $("scene").disabled = $("refresh").disabled = true;
   try {
     await action();
   } catch (error) {
     status(error.message || "操作失败，请刷新后重试。", true);
   } finally {
-    $("editor").disabled = $("refresh").disabled = false;
+    $("editor").disabled = $("platform").disabled = $("scene").disabled = $("refresh").disabled = false;
   }
 }
 
-function call(endpoint, body = {}) {
+function csrfExpired(error) {
+  const code = error && (error.code || error.response?.data?.code);
+  if (code === "csrf_expired") return true;
+  const message = error && (error.message || error.response?.data?.message);
+  return typeof message === "string" && message.includes("页面已过期");
+}
+
+async function call(endpoint, body = {}) {
   const { id, stamp } = boot.instances.find(i => i.id === $("platform").value);
-  return bridge.apiPost(endpoint, {
+  const post = () => bridge.apiPost(endpoint, {
     platform_id: id, stamp, csrf: boot.csrf, scene: $("scene").value, ...body,
   });
+  try {
+    return await post();
+  } catch (error) {
+    if (!csrfExpired(error)) throw error;
+    const fresh = await bridge.apiGet("bootstrap");
+    const current = fresh.instances.find(i => i.id === id);
+    if (!current || current.stamp !== stamp) throw error;
+    boot.csrf = fresh.csrf;
+    return await post();
+  }
 }
 
 function resetPreview() {
@@ -121,6 +139,11 @@ function allowScopeChange() {
   const approved = !dirty && $("approveScope").checked;
   $("reserve").disabled = !approved || !current.scope.can_reserve;
   $("release").disabled = !approved || !current.scope.can_release;
+  $("detach").disabled = !approved || !current.scope.can_detach;
+}
+
+function allowDismiss() {
+  $("dismissLegacy").disabled = dirty || !current.scope.can_dismiss_legacy || !$("approveDismiss").checked;
 }
 
 function allowPublish() {
@@ -131,6 +154,7 @@ const gates = {
   panel_writes_disabled: "适配器尚未启用面板写入（panel_writes），请先在适配器中开启并应用。",
   remote_menu_sync_enabled: "适配器已启用远端菜单同步，请先停用，避免旧同步覆盖手动发布的面板。",
   legacy_panel_present: "适配器的旧托管仍记录着此场景的面板，请先在适配器中停用旧托管并核对。",
+  imported_legacy_panel_present: "已导入的旧快照仍记录着此场景的面板，请确认远端已删除后解除本地快照阻断。",
   legacy_scope_enabled: "适配器的旧托管仍启用着某个场景，请先停用。",
   unresolved_state: "适配器的旧托管有状态未决的面板，请先核对。",
   pending_write: "适配器的旧托管有未完成的写入，请先核对。",
@@ -173,7 +197,7 @@ function renderScope(scope) {
     failed: scope.error === "not_sent" ? "操作未发出。" : "QQ 已拒绝操作。",
   };
   if (scope.can_reserve && scope.state === "free") labels.free = "尚未预留，可预留当前草稿。";
-  let label = labels[scope.state];
+  let label = labels[scope.state] || scope.state;
   if (scope.retry_at > Date.now() / 1000) {
     label += " 请在 " + new Date(scope.retry_at * 1000).toLocaleString("zh-CN") + " 后刷新。";
   }
@@ -182,6 +206,7 @@ function renderScope(scope) {
     inventory: "QQ 在此场景有 " + scope.count + " 个面板，未接管。",
     snapshot_match: "旧面板与导入快照一致，未接管。",
     snapshot_drift: "旧面板与导入快照不一致，未接管。",
+    panel_missing: "远端已不存在此面板，可勾选确认后解绑本地记录。",
   };
   $("observation").hidden = !scope.checked;
   const observation = observations[scope.observation];
@@ -190,9 +215,10 @@ function renderScope(scope) {
   $("operation").hidden = !scope.operation_id;
   $("operation").textContent = scope.operation_id ? "操作 ID：" + scope.operation_id : "";
   $("reconcile").disabled = ["foreign_owner", "partial"].includes(scope.state);
-  $("controls").hidden = !scope.can_reserve && !scope.can_release;
+  $("controls").hidden = !scope.can_reserve && !scope.can_release && !scope.can_detach;
   $("reserve").hidden = !scope.can_reserve;
   $("release").hidden = !scope.can_release;
+  $("detach").hidden = !scope.can_detach;
   $("approveScope").checked = false;
   $("approveScope").disabled = dirty;
   allowScopeChange();
@@ -201,11 +227,16 @@ function renderScope(scope) {
   $("approvePublish").checked = false;
   $("approvePublish").disabled = dirty || !scope.can_publish;
   allowPublish();
+  $("legacyDismiss").hidden = !scope.can_dismiss_legacy;
+  $("approveDismiss").checked = false;
+  $("approveDismiss").disabled = dirty || !scope.can_dismiss_legacy;
+  allowDismiss();
 }
 
 $("approveScope").onchange = allowScopeChange;
 $("approvePublish").onchange = allowPublish;
-for (const action of ["reserve", "release", "reconcile"]) {
+$("approveDismiss").onchange = allowDismiss;
+for (const action of ["reserve", "release", "reconcile", "detach"]) {
   $(action).onclick = () => run(async () => {
     const body = {version: current.scope.version, revision: current.revision, confirm: $("approveScope").checked};
     $("approveScope").checked = false;
@@ -213,9 +244,16 @@ for (const action of ["reserve", "release", "reconcile"]) {
     if (action === "reconcile") status("正在核对面板状态…");
     renderScope(await call(action, body));
     status({reserve: "已在本地预留当前草稿。", release: "已释放本地预留，草稿仍保留。",
-      reconcile: "核对完成，请查看场景预留状态。"}[action]);
+      reconcile: "核对完成，请查看场景预留状态。", detach: "已解绑本地记录，草稿仍保留。"}[action]);
   });
 }
+$("dismissLegacy").onclick = () => run(async () => {
+  const body = {version: current.scope.version, revision: current.revision, confirm: $("approveDismiss").checked};
+  $("approveDismiss").checked = false;
+  allowDismiss();
+  renderScope(await call("dismiss_legacy", body));
+  status("已解除本地快照阻断。");
+});
 
 $("publish").onclick = () => run(async () => {
   const confirmed = $("approvePublish").checked;
@@ -240,6 +278,7 @@ async function load() {
   current = await call("load");
   current.platform = $("platform").value;
   current.scene = $("scene").value;
+  selection = { platform: current.platform, scene: current.scene };
   draft = current.draft;
   draft.selection.selected = draft.selection.selected.filter(id => id !== "qq-v2-panel-menu");
   $("revision").textContent = "草稿版本 " + current.revision;
@@ -271,6 +310,7 @@ async function refresh() {
   $("platform").replaceChildren(...boot.instances.map(i => new Option(i.id, i.id)));
   if (!boot.instances.length) return status("请先在 AstrBot 启用 QQ 官方 V2 实例，再刷新。");
   if (boot.instances.some(i => i.id === old)) $("platform").value = old;
+  selection = { platform: $("platform").value, scene: $("scene").value };
   await load();
 }
 
@@ -283,12 +323,19 @@ function query() {
 $("platform").onchange = $("scene").onchange = () => run(async () => {
   const platform = $("platform").value;
   const scene = $("scene").value;
-  $("platform").value = current.platform;
-  $("scene").value = current.scene;
+  const previous = selection || { platform: $("platform").value, scene: $("scene").value };
+  $("platform").value = previous.platform;
+  $("scene").value = previous.scene;
   if (!await mayDiscard()) return;
   $("platform").value = platform;
   $("scene").value = scene;
-  await load();
+  try {
+    await load();
+  } catch (error) {
+    $("platform").value = previous.platform;
+    $("scene").value = previous.scene;
+    throw error;
+  }
 });
 $("refresh").onclick = () => run(refresh);
 $("mode").onchange = () => {

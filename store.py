@@ -54,9 +54,11 @@ class Instance:
 
 class PanelStore:
     def __init__(self, path: Path):
-        self.db = sqlite3.connect(path, timeout=1)
+        self.db = sqlite3.connect(path, timeout=5)
         self.closed = False
         try:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA busy_timeout=5000")
             self.db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS local_drafts (
@@ -79,6 +81,10 @@ class PanelStore:
                 CREATE TABLE IF NOT EXISTS panel_scopes (
                     robot TEXT NOT NULL, scene TEXT NOT NULL, version INTEGER NOT NULL,
                     owner TEXT, body TEXT NOT NULL, PRIMARY KEY (robot, scene)
+                );
+                CREATE TABLE IF NOT EXISTS migration_dismissals (
+                    instance TEXT NOT NULL, scene TEXT NOT NULL, dismissed_at REAL NOT NULL,
+                    PRIMARY KEY (instance, scene)
                 );
                 """
             )
@@ -184,10 +190,34 @@ class PanelStore:
         return {"revision": 1, "scenes": list(SCENES), "remote_claimed": False}
 
     def imported_snapshot(self, instance: Instance) -> dict | None:
+        if self.closed:
+            raise PanelStoreError("工作区已关闭。")
         row = self.db.execute(
             "SELECT snapshot FROM migrations WHERE instance=?", (instance.key,)
         ).fetchone()
         return json.loads(row[0]) if row else None
+
+    def has_active_legacy_snapshot(self, instance: Instance, scene: str) -> bool:
+        self._check(scene)
+        row = self.db.execute(
+            "SELECT snapshot FROM migrations WHERE instance=?", (instance.key,)
+        ).fetchone()
+        if not row or not json.loads(row[0])["managed_panels"][scene]["panel_id"]:
+            return False
+        dismissed = self.db.execute(
+            "SELECT 1 FROM migration_dismissals WHERE instance=? AND scene=?",
+            (instance.key, scene),
+        ).fetchone()
+        return dismissed is None
+
+    def dismiss_legacy_snapshot(self, instance: Instance, scene: str) -> None:
+        self._check(scene)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute(
+                "INSERT OR REPLACE INTO migration_dismissals VALUES (?, ?, ?)",
+                (instance.key, scene, time.time()),
+            )
 
     def confirmed_plan(self, instance: Instance, scene: str, revision: int) -> str | None:
         self._check(scene)

@@ -105,7 +105,7 @@ def _managed(row: dict, platform_id: str, scene: str) -> None:
     if row["panel_id"] is None and row["previous"] is None and row["state"] != "synced":
         return
     if (
-        not identifier(row["panel_id"])
+        not identifier(row["panel_id"]) or row["panel_id"] in (".", "..")
         or row["platform_id"] != platform_id
         or row["intent"] is None
     ):

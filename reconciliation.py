@@ -1,7 +1,9 @@
 """Reconcile local panel reservations with adapter gates, QQ receipts and read-only views."""
 
+import asyncio
 import math
 import time
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 from uuid import uuid4
@@ -20,6 +22,7 @@ BLOCKER_MESSAGES = {
     "panel_writes_disabled": "适配器未启用面板写入。",
     "remote_menu_sync_enabled": "适配器已启用远端菜单同步。",
     "legacy_panel_present": "适配器旧托管仍记录着此场景的面板。",
+    "imported_legacy_panel_present": "已导入的旧快照仍记录着此场景的面板。",
     "legacy_scope_enabled": "适配器旧托管仍启用着某个场景。",
     "unresolved_state": "适配器旧托管有状态未决的面板。",
     "pending_write": "适配器旧托管有未完成的写入。",
@@ -102,9 +105,8 @@ def begin_operation(store, instance, scene: str, state: dict) -> dict:
         or store.confirmed_plan(instance, scene, state["revision"]) != state["fingerprint"]
     ):
         raise RevisionConflict("当前预留不允许登记新操作。")
-    snapshot = store.imported_snapshot(instance)
-    if snapshot and snapshot["managed_panels"][scene]["panel_id"]:
-        raise RevisionConflict("旧面板仅供核对，不能直接登记操作。")
+    if store.has_active_legacy_snapshot(instance, scene):
+        raise RevisionConflict("旧快照仍记录着此场景的面板，不能直接登记操作。")
     pending = {"op_id": uuid4().hex, "kind": "update_panel" if state["panel_id"] else "create_panel"}
     return store.save_scope(instance, scene, state, {
         "state": "unknown", "pending": pending, "checked": None, "retry_at": None,
@@ -124,7 +126,9 @@ def _matches(detail, panel_id, expected, version=None) -> bool:
     if version is not None and (type(detail.get("version")) is not int or detail["version"] != version):
         return False
     for field in ("user_openids", "group_openids"):
-        ids = detail.get(field, [])
+        ids = detail.get(field)
+        if ids is None and not expected.get(field):
+            ids = []
         if not check_ids(ids, 1000) or sorted(ids) != expected.get(field, []):
             return False
     panel = detail.get("panel")
@@ -174,9 +178,14 @@ async def _scene_count(native, ref, scene) -> int:
 
 async def robot_panel_count(native, ref) -> int:
     """Count every remote panel of this robot across all four scenes."""
+    semaphore = asyncio.Semaphore(4)
+
+    async def list_scene(scene):
+        async with semaphore:
+            return await _list_scene_ids(native, ref, scene)
+
     ids = set()
-    for scene in SCENES:
-        found = await _list_scene_ids(native, ref, scene)
+    for found in await asyncio.gather(*(list_scene(scene) for scene in SCENES)):
         if ids & found:
             raise PanelStoreError("面板列表中有重复 ID。")
         ids |= found
@@ -198,10 +207,15 @@ def _retry_at(error, now):
         delay = float(value)
     except (TypeError, ValueError, OverflowError):
         try:
-            delay = parsedate_to_datetime(value).timestamp() - now
+            parsed = parsedate_to_datetime(value)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            delay = parsed.timestamp() - now
         except (ValueError, TypeError, AttributeError, OverflowError):
             delay = 5
-    return now + max(5, delay) if math.isfinite(now + delay) else now + 60
+    if not math.isfinite(delay):
+        delay = 60
+    return now + min(3600, max(5, delay))
 
 
 async def _detail(native, ref, panel_id):
@@ -266,7 +280,10 @@ async def _receipt(native, ref, state, write_error=None) -> dict:
             return unresolved
     detail = await _detail(native, ref, panel_id)
     if not _matches(detail, panel_id, state["canonical"], version):
-        return {"state": "panel_drift", "error": "panel_drift"}
+        return {
+            "state": "panel_drift", "error": "panel_drift",
+            "observation": "panel_missing" if detail is None else None,
+        }
     return {
         "state": "synced", "panel_id": panel_id, "previous": state["canonical"],
         "pending": None, "error": None, "retry_at": None,
@@ -290,10 +307,14 @@ async def reconcile(native, ref, scene: str, state: dict, imported: dict | None)
         panel_id = state["panel_id"]
         detail = await _detail(native, ref, panel_id)
         if not _matches(detail, panel_id, state["previous"]):
-            return {"state": "panel_drift", "resume_state": state.get("resume_state") or state["state"]}
+            return {
+                "state": "panel_drift",
+                "resume_state": state.get("resume_state") or state["state"],
+                "observation": "panel_missing" if detail is None else None,
+            }
         if state["state"] == "panel_drift":
-            return {"state": state["resume_state"], "resume_state": None}
-        return {"state": state["state"]}
+            return {"state": state["resume_state"], "resume_state": None, "observation": None}
+        return {"state": state["state"], "observation": None}
     if imported and imported["panel_id"]:
         panel_id = imported["panel_id"]
         if not _panel_id(panel_id):

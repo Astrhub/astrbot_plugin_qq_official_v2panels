@@ -16,8 +16,8 @@ from .migration import MAX_SNAPSHOT, SnapshotRejected, parse_snapshot
 from .store import PanelStoreError, PanelWriteDisabled, RevisionConflict
 
 NAME = "astrbot_plugin_qq_official_v2panels"
-ROUTES = ("bootstrap", "load", "preview", "save", "import", "reserve", "release", "reconcile", "publish")
-SLOW_ROUTES = {"publish", "reconcile"}
+ROUTES = ("bootstrap", "load", "preview", "save", "import", "reserve", "release", "reconcile", "publish", "detach", "dismiss_legacy")
+SLOW_ROUTES = {"publish", "reconcile", "detach", "dismiss_legacy"}
 HEADERS = {"Cache-Control": "no-store"}
 
 
@@ -63,7 +63,7 @@ class Control:
             if not self.secret:
                 return error("stopped", "工作区已关闭。", 503)
             user = request.username
-            dashboard = self.plugin.context.get_config()["dashboard"]
+            dashboard = self.plugin.context.get_config().get("dashboard") or {}
             if not user or request.plugin_name != NAME or user != dashboard.get("username"):
                 return error("forbidden", "请使用 Dashboard 管理员账号登录。", 403)
             if not self.plugin.enabled:
@@ -82,12 +82,17 @@ class Control:
                     }
                 else:
                     limit = MAX_SNAPSHOT * 2 + 8192
-                    length = int(request.headers.get("content-length", "-1"))
-                    if not 0 < length <= limit:
-                        return error("request_size", "请求长度无效或超过限制。", 413)
+                    header = request.headers.get("content-length")
+                    if header is not None:
+                        try:
+                            length = int(header)
+                        except (TypeError, ValueError):
+                            return error("request_size", "请求长度无效或超过限制。", 413)
+                        if not 0 < length <= limit:
+                            return error("request_size", "请求长度无效或超过限制。", 413)
                     raw = await request.body()
-                    if len(raw) != length:
-                        return error("request_size", "请求长度不匹配。", 400)
+                    if not 0 < len(raw) <= limit:
+                        return error("request_size", "请求长度无效或超过限制。", 413)
                     body = json.loads(raw)
                     if type(body) is not dict:
                         return error("invalid_request", "请求必须为 JSON 对象。", 400)
@@ -103,7 +108,7 @@ class Control:
                             return error("confirmation_required", "请确认导入四个场景。", 400)
                         snapshot = parse_snapshot(body.get("snapshot"))
                         result = workspace.store.import_snapshot(instance, snapshot)
-                    elif operation in {"reserve", "release", "reconcile", "publish"}:
+                    elif operation in {"reserve", "release", "reconcile", "publish", "detach", "dismiss_legacy"}:
                         result = await workspace.coordinate(instance, scene, operation, body)
                     else:
                         result = await workspace.preview(instance, scene, body, save=operation == "save")
